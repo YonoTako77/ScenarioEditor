@@ -65,6 +65,8 @@ import {
   SceneImageTray,
   type SceneImageTrayTab,
 } from './SceneImageComponents';
+import type { TagCloudItem } from '../utils/tagCloudUtils';
+import { TagEditorBar } from './TagEditorBar';
 
 export interface SceneEditorHandle {
   jumpToLine: (line: number) => void;
@@ -115,6 +117,8 @@ interface SceneEditorPaneProps {
     payloads: MangaNameRegisterPagePayload[]
   ) => { createdCount: number; updatedCount: number; firstIllustrationId?: string };
   onOpenIllustration?: (illustrationId: string) => void;
+  tagSuggestions?: TagCloudItem[];
+  onFilterByTag?: (tag: string) => void;
 }
 
 export const SceneEditorPane = forwardRef<SceneEditorHandle, SceneEditorPaneProps>(
@@ -151,6 +155,8 @@ export const SceneEditorPane = forwardRef<SceneEditorHandle, SceneEditorPaneProp
       onOpenMangaExport,
       onRegisterNameToIllustrations,
       onOpenIllustration,
+      tagSuggestions = [],
+      onFilterByTag,
     },
     ref
   ) => {
@@ -940,6 +946,24 @@ export const SceneEditorPane = forwardRef<SceneEditorHandle, SceneEditorPaneProp
                 </>
               )}
             </div>
+          </div>
+
+          {/* Row 3: Scene Tags (対象案② + Options 3 & 4) */}
+          <div className="border-t border-slate-100 bg-white px-3 @xl:px-4 py-1">
+            <TagEditorBar
+              tags={scene.tags}
+              onChangeTags={(nextTags) =>
+                onUpdateScene({
+                  ...scene,
+                  tags: nextTags.length > 0 ? nextTags : undefined,
+                })
+              }
+              suggestions={tagSuggestions}
+              onFilterByTag={onFilterByTag}
+              accent={isAdult ? 'rose' : 'slate'}
+              compact
+              placeholder="シーンタグを追加（例: 伏線, 回想）..."
+            />
           </div>
         </div>
 

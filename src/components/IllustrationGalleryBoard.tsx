@@ -38,6 +38,13 @@ import {
 } from '../utils/imageExportEngine';
 import { triggerDownload } from '../utils/storageManager';
 import type { ImageExportModalPreset } from './ImageAssetExportModal';
+import {
+  buildTagCloudItems,
+  matchesSelectedTags,
+  toggleTagInSelection,
+  type TagMatchMode,
+} from '../utils/tagCloudUtils';
+import { TagCloud } from './TagCloud';
 
 type BoardViewMode = 'grid' | 'table';
 
@@ -91,6 +98,8 @@ export const IllustrationGalleryBoard: React.FC<IllustrationGalleryBoardProps> =
   const [purposeFilter, setPurposeFilter] = useState<'all' | IllustrationPurpose>('all');
   const [characterFilter, setCharacterFilter] = useState<string>('__all__');
   const [onlyIncomplete, setOnlyIncomplete] = useState(false);
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const [tagMatchMode, setTagMatchMode] = useState<TagMatchMode>('and');
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [isExportingSheet, setIsExportingSheet] = useState(false);
@@ -142,6 +151,11 @@ export const IllustrationGalleryBoard: React.FC<IllustrationGalleryBoardProps> =
     [characters]
   );
 
+  const illustTagItems = useMemo(
+    () => buildTagCloudItems(visibleItems.map((item) => item.tags)),
+    [visibleItems]
+  );
+
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return visibleItems.filter((item) => {
@@ -162,6 +176,9 @@ export const IllustrationGalleryBoard: React.FC<IllustrationGalleryBoardProps> =
       ) {
         return false;
       }
+      if (!matchesSelectedTags(item.tags, selectedTags, tagMatchMode)) {
+        return false;
+      }
       if (!q) return true;
       return (
         item.title.toLowerCase().includes(q) ||
@@ -178,6 +195,8 @@ export const IllustrationGalleryBoard: React.FC<IllustrationGalleryBoardProps> =
     onlyIncomplete,
     purposeFilter,
     characterFilter,
+    selectedTags,
+    tagMatchMode,
     searchQuery,
   ]);
 
@@ -555,6 +574,26 @@ export const IllustrationGalleryBoard: React.FC<IllustrationGalleryBoardProps> =
             </button>
           </div>
         </div>
+
+        {/* Compact Tag Cloud Bar (Placement Option C) */}
+        {(illustTagItems.length > 0 || selectedTags.length > 0) && (
+          <div className="mt-2.5 border-t border-slate-100 pt-2">
+            <TagCloud
+              items={illustTagItems}
+              selectedTags={selectedTags}
+              matchMode={tagMatchMode}
+              onToggleTag={(tag) => setSelectedTags((prev) => toggleTagInSelection(prev, tag))}
+              onChangeMatchMode={setTagMatchMode}
+              onClear={() => setSelectedTags([])}
+              activeMode={activeMode}
+              title="主要タグ"
+              compact
+              maxVisible={10}
+              collapsible={false}
+              totalMatchedCount={filteredItems.length}
+            />
+          </div>
+        )}
       </div>
 
       {/* Main Content Area */}
@@ -687,6 +726,38 @@ export const IllustrationGalleryBoard: React.FC<IllustrationGalleryBoardProps> =
                       </div>
                     )}
 
+                    {(item.tags ?? []).length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {(item.tags ?? []).slice(0, 4).map((tag) => {
+                          const isSelectedTag = selectedTags.includes(tag);
+                          return (
+                            <button
+                              key={tag}
+                              type="button"
+                              onClick={() =>
+                                setSelectedTags((prev) => toggleTagInSelection(prev, tag))
+                              }
+                              title={`タグ「#${tag}」で絞り込みを切替`}
+                              className={`rounded border px-1.5 py-0.5 text-[10px] transition-colors ${
+                                isSelectedTag
+                                  ? isAdult
+                                    ? 'border-rose-600 bg-rose-600 text-white font-medium'
+                                    : 'border-slate-800 bg-slate-800 text-white font-medium'
+                                  : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900'
+                              }`}
+                            >
+                              #{tag}
+                            </button>
+                          );
+                        })}
+                        {(item.tags ?? []).length > 4 && (
+                          <span className="self-center font-code text-[10px] text-slate-400 tabular-nums">
+                            +{(item.tags ?? []).length - 4}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
                     {/* Quick Status Dropdown */}
                     <div className="mt-auto flex items-center justify-between gap-2 border-t border-slate-100 pt-2">
                       <div className="flex items-center gap-1.5">
@@ -764,9 +835,50 @@ export const IllustrationGalleryBoard: React.FC<IllustrationGalleryBoardProps> =
                               </div>
                             )}
                           </div>
-                          <span className="font-semibold text-slate-900 hover:text-violet-700">
-                            {item.title}
-                          </span>
+                          <div className="min-w-0">
+                            <span className="block font-semibold text-slate-900 hover:text-violet-700">
+                              {item.title}
+                            </span>
+                            {(item.tags ?? []).length > 0 && (
+                              <div className="mt-0.5 flex flex-wrap gap-1">
+                                {(item.tags ?? []).slice(0, 3).map((tag) => {
+                                  const isSelectedTag = selectedTags.includes(tag);
+                                  return (
+                                    <span
+                                      key={tag}
+                                      role="button"
+                                      tabIndex={0}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setSelectedTags((prev) =>
+                                          toggleTagInSelection(prev, tag)
+                                        );
+                                      }}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter' || e.key === ' ') {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          setSelectedTags((prev) =>
+                                            toggleTagInSelection(prev, tag)
+                                          );
+                                        }
+                                      }}
+                                      title={`タグ「#${tag}」で絞り込みを切替`}
+                                      className={`rounded border px-1 py-0.2 text-[10px] transition-colors ${
+                                        isSelectedTag
+                                          ? isAdult
+                                            ? 'border-rose-600 bg-rose-600 text-white font-medium'
+                                            : 'border-slate-800 bg-slate-800 text-white font-medium'
+                                          : 'border-slate-200 bg-slate-50 text-slate-500 hover:border-slate-300 hover:text-slate-900'
+                                      }`}
+                                    >
+                                      #{tag}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
                         </button>
                       </td>
                       <td className="px-3 py-2 font-code text-[11px] text-slate-500">

@@ -17,6 +17,11 @@ import {
   stripSceneImageTags,
 } from './imageUtils';
 import { proofreadMangaScene } from './mangaEngine';
+import {
+  formatInlineYamlTags,
+  normalizeTagList,
+  parseInlineYamlTags,
+} from './tagCloudUtils';
 
 const STANDARD_COMMON_KEYS = new Set([
   'name',
@@ -756,6 +761,10 @@ export function proofreadScene(
 export function serializeSceneMarkdown(scene: SceneData): string {
   const charsList = scene.characters.join(', ');
   const extraLines: string[] = [];
+  const cleanTags = normalizeTagList(scene.tags);
+  if (cleanTags.length > 0) {
+    extraLines.push(`tags: ${formatInlineYamlTags(cleanTags)}`);
+  }
   if (scene.format === 'manga') {
     extraLines.push(`format: manga`);
     if (scene.mangaBinding && scene.mangaBinding !== 'rtl') {
@@ -813,6 +822,9 @@ export function parseSceneMarkdown(filename: string, content: string): SceneData
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const tagsRaw = getField('tags');
+  const parsedTags = tagsRaw ? parseInlineYamlTags(tagsRaw) : [];
+
   const formatRaw = getField('format');
   const format: SceneFormat | undefined = formatRaw === 'manga' ? 'manga' : undefined;
   const bindingRaw = getField('mangaBinding');
@@ -829,6 +841,7 @@ export function parseSceneMarkdown(filename: string, content: string): SceneData
     visibility,
     characters,
     body,
+    ...(parsedTags.length > 0 ? { tags: parsedTags } : {}),
     ...(format ? { format } : {}),
     ...(mangaBinding ? { mangaBinding } : {}),
     ...(mangaStartPage ? { mangaStartPage } : {}),

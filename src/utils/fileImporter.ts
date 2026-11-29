@@ -30,6 +30,7 @@ import {
 import { parseIdeaMarkdown } from './ideaUtils';
 import { normalizeIllustrationAssetData } from './illustrationUtils';
 import { parseSceneMarkdown } from './scenarioEngine';
+import { normalizeTagList } from './tagCloudUtils';
 import {
   getCharacterFilename,
   getIdeaFilename,
@@ -582,6 +583,7 @@ async function importWorldFiles(
     const adultNote = getStringField(obj, 'adultNote');
     const enableAdultNote = Boolean(obj.enableAdultNote || adultNote.trim().length > 0);
     const images = normalizeReferenceImages(obj.images, MAX_REFERENCE_IMAGES);
+    const tags = normalizeTagList(obj.tags);
 
     importedItems.push({
       id: newId,
@@ -596,6 +598,7 @@ async function importWorldFiles(
       enableAdultNote,
       adultNote,
       relatedCharacterIds,
+      ...(tags.length > 0 ? { tags } : {}),
     });
     importedNames.push(name);
   }

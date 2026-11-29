@@ -15,12 +15,9 @@ import {
   Lightbulb,
   Palette,
   PenLine,
-  Plus,
   Sparkles,
-  Tag,
   Trash2,
   UserPlus,
-  X,
 } from 'lucide-react';
 import type {
   ActiveMode,
@@ -51,6 +48,8 @@ import {
   type SendIdeaImageTarget,
 } from './IdeaIllustrationPanel';
 import type { ImageExportModalPreset } from './ImageAssetExportModal';
+import { TagEditorBar } from './TagEditorBar';
+import type { TagCloudItem } from '../utils/tagCloudUtils';
 
 type IdeaViewMode = 'edit' | 'split' | 'preview';
 
@@ -85,6 +84,8 @@ interface IdeaEditorPaneProps {
     target: SendIdeaImageTarget
   ) => { ok: boolean; message: string };
   onOpenImageExport?: (preset: ImageExportModalPreset) => void;
+  tagSuggestions?: TagCloudItem[];
+  onFilterByTag?: (tag: string) => void;
 }
 
 const STATUS_ORDER: IdeaStatus[] = ['spark', 'drafting', 'adopted'];
@@ -143,6 +144,8 @@ export const IdeaEditorPane: React.FC<IdeaEditorPaneProps> = ({
   onPromote,
   onSendImageToEntity,
   onOpenImageExport,
+  tagSuggestions = [],
+  onFilterByTag,
 }) => {
   const isAdult = activeMode === 'adult';
   const kind: IdeaKind = idea.kind === 'illustration' ? 'illustration' : 'note';
@@ -152,7 +155,6 @@ export const IdeaEditorPane: React.FC<IdeaEditorPaneProps> = ({
   const promoteMenuRef = useRef<HTMLDivElement>(null);
 
   const [viewMode, setViewMode] = useState<IdeaViewMode>('edit');
-  const [tagDraft, setTagDraft] = useState('');
   const [isEditingFilename, setIsEditingFilename] = useState(false);
   const [filenameDraft, setFilenameDraft] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -341,18 +343,6 @@ export const IdeaEditorPane: React.FC<IdeaEditorPaneProps> = ({
     const el = textareaRef.current;
     if (!el) return;
     setSelectionRange({ start: el.selectionStart, end: el.selectionEnd });
-  };
-
-  const handleAddTag = () => {
-    const cleaned = tagDraft.trim().replace(/^#/, '');
-    if (!cleaned) return;
-    const next = Array.from(new Set([...(idea.tags ?? []), cleaned]));
-    touchUpdate({ tags: next });
-    setTagDraft('');
-  };
-
-  const handleRemoveTag = (tag: string) => {
-    touchUpdate({ tags: (idea.tags ?? []).filter((t) => t !== tag) });
   };
 
   const handleCommitFilename = () => {
@@ -1021,57 +1011,24 @@ export const IdeaEditorPane: React.FC<IdeaEditorPaneProps> = ({
         </div>
 
         {/* Tags row */}
-        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-          <Tag className="h-3 w-3 shrink-0 text-slate-400" />
-          {(idea.tags ?? []).map((tag) => (
-            <span
-              key={tag}
-              className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] text-slate-700"
-            >
-              <span>#{tag}</span>
-              <button
-                type="button"
-                onClick={() => handleRemoveTag(tag)}
-                aria-label={`タグ「${tag}」を削除`}
-                className="text-slate-400 hover:text-rose-600"
-              >
-                <X className="h-2.5 w-2.5" />
-              </button>
-            </span>
-          ))}
-          <div className="inline-flex items-center gap-1">
-            <input
-              type="text"
-              value={tagDraft}
-              onChange={(e) => setTagDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  handleAddTag();
-                }
-              }}
-              placeholder="タグを追加..."
-              aria-label="タグを追加"
-              className="w-28 rounded border border-dashed border-slate-300 bg-transparent px-1.5 py-0.5 text-[11px] text-slate-700 placeholder:text-slate-400 focus:border-amber-400 focus:bg-white focus:outline-none"
-            />
-            {tagDraft.trim() && (
-              <button
-                type="button"
-                onClick={handleAddTag}
-                className="inline-flex items-center rounded border border-slate-200 bg-slate-100 p-0.5 text-slate-600 hover:bg-slate-200"
-                title="タグを追加"
-              >
-                <Plus className="h-3 w-3" />
-              </button>
-            )}
-          </div>
-
-          {promoteFeedback && (
-            <span className="ml-auto inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
-              <Check className="h-3 w-3" />
-              {promoteFeedback}
-            </span>
-          )}
+        <div className="mt-2.5">
+          <TagEditorBar
+            tags={idea.tags}
+            onChangeTags={(nextTags) =>
+              touchUpdate({ tags: nextTags.length > 0 ? nextTags : undefined })
+            }
+            suggestions={tagSuggestions}
+            onFilterByTag={onFilterByTag}
+            accent={isAdult ? 'rose' : 'amber'}
+            rightSlot={
+              promoteFeedback ? (
+                <span className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+                  <Check className="h-3 w-3" />
+                  {promoteFeedback}
+                </span>
+              ) : undefined
+            }
+          />
         </div>
       </div>
 

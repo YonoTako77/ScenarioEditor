@@ -46,6 +46,12 @@ import {
   getSceneFilename,
   getWorldFilename,
 } from '../utils/storageManager';
+import {
+  matchesSelectedTags,
+  type TagCloudItem,
+  type TagMatchMode,
+} from '../utils/tagCloudUtils';
+import { TagCloud } from './TagCloud';
 
 interface LeftTreePaneProps {
   activeMode: ActiveMode;
@@ -148,6 +154,13 @@ interface LeftTreePaneProps {
   onImportFiles: (type: ImportEntityType, files: FileList | File[], targetFolder?: string) => void;
   importNotification: ImportNotification | null;
   onDismissImportNotification: () => void;
+  tagCloudItems: TagCloudItem[];
+  selectedTags: string[];
+  tagMatchMode: TagMatchMode;
+  onToggleTag: (tag: string) => void;
+  onChangeTagMatchMode: (mode: TagMatchMode) => void;
+  onClearTags: () => void;
+  onOpenTagManager?: () => void;
   isOverlay?: boolean;
   onClose?: () => void;
 }
@@ -226,9 +239,51 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
   onImportFiles,
   importNotification,
   onDismissImportNotification,
+  tagCloudItems,
+  selectedTags,
+  tagMatchMode,
+  onToggleTag,
+  onChangeTagMatchMode,
+  onClearTags,
+  onOpenTagManager,
   isOverlay = false,
   onClose,
 }) => {
+  const isTagFiltering = selectedTags.length > 0;
+  const filteredIdeas = useMemo(
+    () =>
+      isTagFiltering
+        ? ideas.filter((item) => matchesSelectedTags(item.tags, selectedTags, tagMatchMode))
+        : ideas,
+    [ideas, isTagFiltering, selectedTags, tagMatchMode]
+  );
+  const filteredWorldSettings = useMemo(
+    () =>
+      isTagFiltering
+        ? worldSettings.filter((w) => matchesSelectedTags(w.tags, selectedTags, tagMatchMode))
+        : worldSettings,
+    [worldSettings, isTagFiltering, selectedTags, tagMatchMode]
+  );
+  const filteredScenes = useMemo(
+    () =>
+      isTagFiltering
+        ? scenes.filter((s) => matchesSelectedTags(s.tags, selectedTags, tagMatchMode))
+        : scenes,
+    [scenes, isTagFiltering, selectedTags, tagMatchMode]
+  );
+  const filteredIllustrations = useMemo(
+    () =>
+      isTagFiltering
+        ? illustrations.filter((item) => matchesSelectedTags(item.tags, selectedTags, tagMatchMode))
+        : illustrations,
+    [illustrations, isTagFiltering, selectedTags, tagMatchMode]
+  );
+  const totalTagMatchedCount =
+    filteredIdeas.length +
+    filteredWorldSettings.length +
+    filteredScenes.length +
+    filteredIllustrations.length;
+
   const [openFolders, setOpenFolders] = useState({
     ideas: true,
     characters: true,
@@ -617,7 +672,7 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
     setSceneRenameError(null);
   };
 
-  const rootScenes = scenes.filter((s) => !s.folder);
+  const rootScenes = filteredScenes.filter((s) => !s.folder);
   const linkedPlotsBySceneFolder = useMemo(() => {
     const map = new Map<string, PlotData[]>();
     for (const p of plots) {
@@ -629,7 +684,7 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
     return map;
   }, [plots]);
 
-  const canDragScene = scenes.length > 1 || sceneFolders.length > 0;
+  const canDragScene = !isTagFiltering && (scenes.length > 1 || sceneFolders.length > 0);
 
   const renderSceneRow = (scene: SceneData) => {
     const active = selectedItem.type === 'scene' && selectedItem.id === scene.sceneId;
@@ -931,8 +986,8 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
     );
   };
 
-  const rootWorldSettings = worldSettings.filter((w) => !w.folder);
-  const canDragWorld = worldSettings.length > 1 || worldFolders.length > 0;
+  const rootWorldSettings = filteredWorldSettings.filter((w) => !w.folder);
+  const canDragWorld = !isTagFiltering && (worldSettings.length > 1 || worldFolders.length > 0);
 
   const renderWorldRow = (item: WorldSettingData) => {
     const active = selectedItem.type === 'world' && selectedItem.id === item.id;
@@ -1067,8 +1122,8 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
     );
   };
 
-  const rootIdeas = ideas.filter((item) => !item.folder || !ideaFolders.includes(item.folder));
-  const canDragIdea = ideas.length > 1 || ideaFolders.length > 0;
+  const rootIdeas = filteredIdeas.filter((item) => !item.folder || !ideaFolders.includes(item.folder));
+  const canDragIdea = !isTagFiltering && (ideas.length > 1 || ideaFolders.length > 0);
 
   const renderIdeaRow = (idea: IdeaNoteData) => {
     const active = selectedItem.type === 'idea' && selectedItem.id === idea.id;
@@ -1212,8 +1267,9 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
     );
   };
 
-  const rootIllustrations = illustrations.filter((item) => !item.folder);
-  const canDragIllustration = illustrations.length > 1 || illustrationFolders.length > 0;
+  const rootIllustrations = filteredIllustrations.filter((item) => !item.folder);
+  const canDragIllustration =
+    !isTagFiltering && (illustrations.length > 1 || illustrationFolders.length > 0);
   const doneIllustrationCount = useMemo(
     () => illustrations.filter((item) => item.status === 'done').length,
     [illustrations]
@@ -1411,6 +1467,24 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
         </div>
       </div>
 
+      {/* Cross-section Tag Cloud Filter (Placement Option C + Target Option ② + Options 1 & 2) */}
+      {(tagCloudItems.length > 0 || isTagFiltering) && (
+        <TagCloud
+          items={tagCloudItems}
+          selectedTags={selectedTags}
+          matchMode={tagMatchMode}
+          onToggleTag={onToggleTag}
+          onChangeMatchMode={onChangeTagMatchMode}
+          onClear={onClearTags}
+          activeMode={activeMode}
+          maxVisible={12}
+          collapsible
+          defaultOpen
+          totalMatchedCount={totalTagMatchedCount}
+          onOpenTagManager={onOpenTagManager}
+        />
+      )}
+
       {/* Hidden file inputs for existing-file imports */}
       <input
         ref={jsonFileInputRef}
@@ -1523,7 +1597,26 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
       )}
 
       <div className="flex-1 overflow-y-auto px-2 py-2.5 space-y-3 text-xs">
+        {isTagFiltering && totalTagMatchedCount === 0 && (
+          <div className="rounded-md border border-slate-200 bg-white px-3 py-4 text-center">
+            <p className="text-[11px] font-medium text-slate-700">
+              一致する項目がありません
+            </p>
+            <p className="mt-1 text-[10px] text-slate-500">
+              選択中のタグ条件（{tagMatchMode.toUpperCase()}）に該当するファイルはありません。
+            </p>
+            <button
+              type="button"
+              onClick={onClearTags}
+              className="mt-2.5 inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+            >
+              絞り込みを解除
+            </button>
+          </div>
+        )}
+
         {/* ideas/ (Placement Option A: Top of project tree) */}
+        {(!isTagFiltering || filteredIdeas.length > 0) && (
         <div
           onDragOver={(e) => {
             handleExternalDragOver(e, 'idea', undefined);
@@ -1583,6 +1676,11 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
               <Lightbulb className="h-3.5 w-3.5 text-amber-500" />
               <span className="font-code text-[11px]">ideas/</span>
               <span className="text-[10px] font-normal text-slate-400">アイディア</span>
+              {isTagFiltering && (
+                <span className="rounded bg-slate-200/80 px-1 py-0.2 font-code text-[10px] font-semibold text-slate-700 tabular-nums">
+                  {filteredIdeas.length}
+                </span>
+              )}
             </button>
             <div className="flex items-center gap-0.5">
               <button
@@ -1643,7 +1741,7 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
             </div>
           )}
 
-          {openFolders.ideas && (
+          {(isTagFiltering || openFolders.ideas) && (
             <div className="mt-0.5 space-y-1 pl-3">
               {isAddingIdeaFolder && (
                 <div className="mb-1.5 rounded border border-slate-200 bg-white p-1.5 space-y-1">
@@ -1696,8 +1794,9 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
 
               {/* Idea Subfolders */}
               {ideaFolders.map((folder) => {
-                const itemsInFolder = ideas.filter((item) => item.folder === folder);
-                const isSubOpen = !closedIdeaSubfolders[folder];
+                const itemsInFolder = filteredIdeas.filter((item) => item.folder === folder);
+                if (isTagFiltering && itemsInFolder.length === 0) return null;
+                const isSubOpen = isTagFiltering || !closedIdeaSubfolders[folder];
                 const isRenaming = renamingIdeaFolder === folder;
                 const isDropHere = dropTargetIdeaFolder === folder;
                 const isFolderDragging = draggingIdeaFolder === folder;
@@ -2016,8 +2115,10 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
             </div>
           )}
         </div>
+        )}
 
         {/* characters/ */}
+        {!isTagFiltering && (
         <div
           onDragOver={(e) => {
             handleExternalDragOver(e, 'character', undefined);
@@ -2468,8 +2569,10 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
             </div>
           )}
         </div>
+        )}
 
         {/* world/ (世界観設定) */}
+        {(!isTagFiltering || filteredWorldSettings.length > 0) && (
         <div
           onDragOver={(e) => {
             handleExternalDragOver(e, 'world', undefined);
@@ -2529,6 +2632,11 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
               <Folder className="h-3.5 w-3.5 text-slate-400" />
               <span className="font-code text-[11px]">world/</span>
               <span className="text-[10px] font-normal text-slate-400">世界観</span>
+              {isTagFiltering && (
+                <span className="rounded bg-slate-200/80 px-1 py-0.2 font-code text-[10px] font-semibold text-slate-700 tabular-nums">
+                  {filteredWorldSettings.length}
+                </span>
+              )}
             </button>
             <div className="flex items-center gap-0.5">
               <button
@@ -2573,7 +2681,7 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
             </div>
           )}
 
-          {openFolders.world && (
+          {(isTagFiltering || openFolders.world) && (
             <div className="mt-0.5 space-y-1 pl-3">
               {isAddingWorldFolder && (
                 <div className="mb-1.5 rounded border border-slate-200 bg-white p-1.5 space-y-1">
@@ -2626,8 +2734,9 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
 
               {/* World Subfolders (舞台設定 / アイテム設定 / custom) */}
               {worldFolders.map((folder) => {
-                const itemsInFolder = worldSettings.filter((w) => w.folder === folder);
-                const isSubOpen = !closedWorldSubfolders[folder];
+                const itemsInFolder = filteredWorldSettings.filter((w) => w.folder === folder);
+                if (isTagFiltering && itemsInFolder.length === 0) return null;
+                const isSubOpen = isTagFiltering || !closedWorldSubfolders[folder];
                 const isRenaming = renamingWorldFolder === folder;
                 const isDropHere = dropTargetWorldFolder === folder;
                 const isFolderDragging = draggingWorldFolder === folder;
@@ -2923,8 +3032,10 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
             </div>
           )}
         </div>
+        )}
 
         {/* plots/ */}
+        {!isTagFiltering && (
         <div
           onDragOver={(e) => {
             handleExternalDragOver(e, 'plot', undefined);
@@ -3143,8 +3254,10 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
             </div>
           )}
         </div>
+        )}
 
         {/* scenes/ */}
+        {(!isTagFiltering || filteredScenes.length > 0) && (
         <div
           onDragOver={(e) => {
             handleExternalDragOver(e, 'scene', undefined);
@@ -3205,6 +3318,11 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
               )}
               <Folder className="h-3.5 w-3.5 text-slate-400" />
               <span className="font-code text-[11px]">scenes/</span>
+              {isTagFiltering && (
+                <span className="rounded bg-slate-200/80 px-1 py-0.2 font-code text-[10px] font-semibold text-slate-700 tabular-nums">
+                  {filteredScenes.length}
+                </span>
+              )}
             </button>
             <div className="flex items-center gap-0.5">
               <button
@@ -3249,7 +3367,7 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
             </div>
           )}
 
-          {openFolders.scenes && (
+          {(isTagFiltering || openFolders.scenes) && (
             <div className="mt-0.5 space-y-1 pl-3">
               {isAddingSceneFolder && (
                 <div className="mb-1.5 rounded border border-slate-200 bg-white p-1.5 space-y-1">
@@ -3302,8 +3420,9 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
 
               {/* User-created Scene Subfolders */}
               {sceneFolders.map((folder) => {
-                const scenesInFolder = scenes.filter((s) => s.folder === folder);
-                const isSubOpen = !closedSceneSubfolders[folder];
+                const scenesInFolder = filteredScenes.filter((s) => s.folder === folder);
+                if (isTagFiltering && scenesInFolder.length === 0) return null;
+                const isSubOpen = isTagFiltering || !closedSceneSubfolders[folder];
                 const isRenaming = renamingSceneFolder === folder;
                 const isDropHere = dropTargetSceneFolder === folder;
                 const isFolderDragging = draggingSceneFolder === folder;
@@ -3615,8 +3734,10 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
             </div>
           )}
         </div>
+        )}
 
         {/* illustrations/ (配置案A: placed directly below scenes/) */}
+        {(!isTagFiltering || filteredIllustrations.length > 0) && (
         <div
           onDragOver={(e) => {
             if (handleExternalDragOver(e, 'illustration')) return;
@@ -3669,6 +3790,11 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
               <ImageIcon className="h-3.5 w-3.5 text-slate-500 shrink-0" />
               <span className="font-code text-xs">illustrations/</span>
               <span className="text-[11px] text-slate-400 truncate">イラスト管理</span>
+              {isTagFiltering && (
+                <span className="rounded bg-slate-200/80 px-1 py-0.2 font-code text-[10px] font-semibold text-slate-700 tabular-nums">
+                  {filteredIllustrations.length}
+                </span>
+              )}
             </button>
             <div className="flex items-center gap-0.5 shrink-0">
               <button
@@ -3702,7 +3828,7 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
             </div>
           </div>
 
-          {openFolders.illustrations && (
+          {(isTagFiltering || openFolders.illustrations) && (
             <div className="mt-0.5 space-y-0.5 pl-2">
               {/* Top-level Gallery & Progress Board shortcut (管理案③) */}
               <button
@@ -3777,8 +3903,9 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
 
               {/* Illustration Subfolders */}
               {illustrationFolders.map((folder) => {
-                const itemsInFolder = illustrations.filter((item) => item.folder === folder);
-                const isSubOpen = !closedIllustSubfolders[folder];
+                const itemsInFolder = filteredIllustrations.filter((item) => item.folder === folder);
+                if (isTagFiltering && itemsInFolder.length === 0) return null;
+                const isSubOpen = isTagFiltering || !closedIllustSubfolders[folder];
                 const isDropTarget = dropTargetIllustFolder === folder;
                 const isExternalFolderDrop = isExternalDropActive('illustration', folder);
                 const isFolderDragging = draggingIllustFolder === folder;
@@ -4066,6 +4193,7 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
             </div>
           )}
         </div>
+        )}
       </div>
 
       {/* Mode legend at bottom of left tree */}

@@ -54,6 +54,20 @@ import {
   type CharacterDeleteUndoSnapshot,
 } from './utils/characterDeletion';
 import {
+  buildTagCloudItems,
+  toggleTagInSelection,
+  type TagMatchMode,
+} from './utils/tagCloudUtils';
+import {
+  captureTagMutationSnapshot,
+  deleteTagsInWorkspace,
+  replaceTagsInWorkspace,
+  restoreTagMutationSnapshot,
+  type TagMutationSnapshot,
+  type TagSectionKey,
+  type TagUsageEntry,
+} from './utils/tagManagerUtils';
+import {
   AUTO_SNAPSHOT_INTERVAL_MS,
   HISTORY_DIR_NAME,
   getCharacterFilename,
@@ -76,6 +90,7 @@ import {
 } from './utils/storageManager';
 import { HeaderBar } from './components/HeaderBar';
 import { HistoryModal } from './components/HistoryModal';
+import { TagManagerModal } from './components/TagManagerModal';
 import { LeftTreePane } from './components/LeftTreePane';
 import {
   SceneEditorPane,
@@ -150,6 +165,8 @@ export default function App() {
   const [rightPaneOpen, setRightPaneOpen] = useState<boolean>(() => getViewportTier() === 'wide');
 
   const [cursorIndex, setCursorIndex] = useState(0);
+  const [sidebarSelectedTags, setSidebarSelectedTags] = useState<string[]>([]);
+  const [sidebarTagMatchMode, setSidebarTagMatchMode] = useState<TagMatchMode>('and');
 
   const [saveStatus, setSaveStatus] = useState<SaveStatus>({
     state: 'saved',
@@ -168,6 +185,9 @@ export default function App() {
   const [isNewProjectModalOpen, setIsNewProjectModalOpen] = useState(false);
   const [isResetBrowserModalOpen, setIsResetBrowserModalOpen] = useState(false);
   const [isHistoryModalOpen, setIsHistoryModalOpen] = useState(false);
+  const [isTagManagerOpen, setIsTagManagerOpen] = useState(false);
+  const [tagUndoSnapshot, setTagUndoSnapshot] = useState<TagMutationSnapshot | null>(null);
+  const tagUndoTimerRef = useRef<number | null>(null);
   const [mangaExportModal, setMangaExportModal] = useState<{
     isOpen: boolean;
     tab: 'csp' | 'script';
@@ -3895,6 +3915,121 @@ export default function App() {
     triggerDownload(filename, content);
   };
 
+  const projectTagCloudItems = useMemo(
+    () =>
+      buildTagCloudItems([
+        ...(workspace.ideas ?? []).map((item) => item.tags),
+        ...(workspace.worldSettings ?? []).map((item) => item.tags),
+        ...workspace.scenes.map((item) => item.tags),
+        ...(workspace.illustrations ?? []).map((item) => item.tags),
+      ]),
+    [workspace.ideas, workspace.worldSettings, workspace.scenes, workspace.illustrations]
+  );
+
+  const handleToggleSidebarTag = useCallback((tag: string) => {
+    setSidebarSelectedTags((prev) => toggleTagInSelection(prev, tag));
+  }, []);
+
+  const handleClearSidebarTags = useCallback(() => {
+    setSidebarSelectedTags([]);
+  }, []);
+
+  const handleReverseFilterByTag = useCallback((tag: string) => {
+    setSidebarSelectedTags([tag]);
+    setFocusMode(false);
+    setLeftPaneOpen(true);
+  }, []);
+
+  const clearTagUndoTimer = useCallback(() => {
+    if (tagUndoTimerRef.current !== null) {
+      window.clearTimeout(tagUndoTimerRef.current);
+      tagUndoTimerRef.current = null;
+    }
+  }, []);
+
+  const handleCloseTagManager = useCallback(() => {
+    setIsTagManagerOpen(false);
+    clearTagUndoTimer();
+    if (tagUndoSnapshot) {
+      tagUndoTimerRef.current = window.setTimeout(() => {
+        setTagUndoSnapshot(null);
+        tagUndoTimerRef.current = null;
+      }, 12000);
+    }
+  }, [clearTagUndoTimer, tagUndoSnapshot]);
+
+  const handleReplaceProjectTags = useCallback(
+    (sourceTags: string[], targetTag: string, scopes: TagSectionKey[]) => {
+      const result = replaceTagsInWorkspace(
+        workspace,
+        sourceTags,
+        targetTag,
+        scopes,
+        sidebarSelectedTags
+      );
+      if (result.affectedItemCount === 0) return;
+
+      clearTagUndoTimer();
+      const description =
+        sourceTags.length === 1
+          ? `「#${sourceTags[0]}」を「#${targetTag}」に置換しました（${result.affectedItemCount}件を更新）`
+          : `${sourceTags.length}個のタグを「#${targetTag}」に統合しました（${result.affectedItemCount}件を更新）`;
+
+      const snapshot = captureTagMutationSnapshot(workspace, sidebarSelectedTags, description);
+      setTagUndoSnapshot(snapshot);
+      setWorkspace(result.workspace);
+      setSidebarSelectedTags(result.nextSidebarSelectedTags);
+    },
+    [workspace, sidebarSelectedTags, clearTagUndoTimer]
+  );
+
+  const handleDeleteProjectTags = useCallback(
+    (sourceTags: string[], scopes: TagSectionKey[]) => {
+      const result = deleteTagsInWorkspace(
+        workspace,
+        sourceTags,
+        scopes,
+        sidebarSelectedTags
+      );
+      if (result.affectedItemCount === 0) return;
+
+      clearTagUndoTimer();
+      const description =
+        sourceTags.length === 1
+          ? `「#${sourceTags[0]}」を削除しました（${result.affectedItemCount}件から除去）`
+          : `${sourceTags.length}個のタグを削除しました（${result.affectedItemCount}件から除去）`;
+
+      const snapshot = captureTagMutationSnapshot(workspace, sidebarSelectedTags, description);
+      setTagUndoSnapshot(snapshot);
+      setWorkspace(result.workspace);
+      setSidebarSelectedTags(result.nextSidebarSelectedTags);
+    },
+    [workspace, sidebarSelectedTags, clearTagUndoTimer]
+  );
+
+  const handleUndoTagMutation = useCallback(() => {
+    if (!tagUndoSnapshot) return;
+    clearTagUndoTimer();
+    const restored = restoreTagMutationSnapshot(workspace, tagUndoSnapshot);
+    setWorkspace(restored.workspace);
+    setSidebarSelectedTags(restored.sidebarSelectedTags);
+    setTagUndoSnapshot(null);
+  }, [workspace, tagUndoSnapshot, clearTagUndoTimer]);
+
+  const handleDismissTagUndo = useCallback(() => {
+    clearTagUndoTimer();
+    setTagUndoSnapshot(null);
+  }, [clearTagUndoTimer]);
+
+  const handleJumpToTagUsage = useCallback(
+    (usage: TagUsageEntry) => {
+      setSelectedItem({ type: usage.section, id: usage.id });
+      if (isLeftOverlay) setLeftPaneOpen(false);
+      if (isRightOverlay) setRightPaneOpen(false);
+    },
+    [isLeftOverlay, isRightOverlay]
+  );
+
   const leftTreeElement = (
     <LeftTreePane
       activeMode={activeMode}
@@ -3962,6 +4097,16 @@ export default function App() {
       onImportFiles={(type, files, targetFolder) => void handleImportFiles(type, files, targetFolder)}
       importNotification={importNotification}
       onDismissImportNotification={handleDismissImportNotification}
+      tagCloudItems={projectTagCloudItems}
+      selectedTags={sidebarSelectedTags}
+      tagMatchMode={sidebarTagMatchMode}
+      onToggleTag={handleToggleSidebarTag}
+      onChangeTagMatchMode={setSidebarTagMatchMode}
+      onClearTags={handleClearSidebarTags}
+      onOpenTagManager={() => {
+        clearTagUndoTimer();
+        setIsTagManagerOpen(true);
+      }}
       isOverlay={isLeftOverlay}
       onClose={isLeftOverlay ? () => setLeftPaneOpen(false) : undefined}
     />
@@ -4001,6 +4146,12 @@ export default function App() {
         if (isRightOverlay) {
           setRightPaneOpen(false);
         }
+      }}
+      onFilterByTag={(tag) => {
+        if (isRightOverlay) {
+          setRightPaneOpen(false);
+        }
+        handleReverseFilterByTag(tag);
       }}
       isOverlay={isRightOverlay}
       onClose={isRightOverlay ? () => setRightPaneOpen(false) : undefined}
@@ -4061,6 +4212,11 @@ export default function App() {
         onOpenHistory={() => {
           setIsHistoryModalOpen(true);
           void refreshHistory();
+        }}
+        tagCount={projectTagCloudItems.length}
+        onOpenTagManager={() => {
+          clearTagUndoTimer();
+          setIsTagManagerOpen(true);
         }}
         leftPaneOpen={showLeftPane}
         rightPaneOpen={showRightPane}
@@ -4166,6 +4322,8 @@ export default function App() {
               }
               onRegisterNameToIllustrations={handleRegisterMangaNamesToIllustrations}
               onOpenIllustration={(id) => setSelectedItem({ type: 'illustration', id })}
+              tagSuggestions={projectTagCloudItems}
+              onFilterByTag={handleReverseFilterByTag}
             />
           )}
 
@@ -4242,6 +4400,8 @@ export default function App() {
               onDeleteWorldSetting={handleDeleteWorldSetting}
               onMoveWorldToFolder={handleMoveWorldToFolder}
               onOpenCharacter={(charId) => setSelectedItem({ type: 'character', id: charId })}
+              tagSuggestions={projectTagCloudItems}
+              onFilterByTag={handleReverseFilterByTag}
             />
           )}
 
@@ -4277,6 +4437,8 @@ export default function App() {
               onOpenImageExport={(preset) =>
                 setImageExportModal({ isOpen: true, preset })
               }
+              tagSuggestions={projectTagCloudItems}
+              onFilterByTag={handleReverseFilterByTag}
             />
           )}
 
@@ -4319,6 +4481,8 @@ export default function App() {
               onOpenImageExport={(preset) =>
                 setImageExportModal({ isOpen: true, preset })
               }
+              tagSuggestions={projectTagCloudItems}
+              onFilterByTag={handleReverseFilterByTag}
             />
           )}
 
@@ -4423,6 +4587,32 @@ export default function App() {
         </div>
       )}
 
+      {!isTagManagerOpen && tagUndoSnapshot && !deletedCharacterUndo && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 left-1/2 z-40 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-3 rounded-lg border border-slate-700 bg-slate-900/95 px-4 py-2.5 text-xs text-white shadow-lg"
+        >
+          <span className="truncate">{tagUndoSnapshot.description}</span>
+          <button
+            type="button"
+            onClick={handleUndoTagMutation}
+            className="inline-flex shrink-0 items-center gap-1 rounded bg-white/15 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/25 transition-colors"
+          >
+            <RotateCcw className="h-3 w-3" />
+            <span>元に戻す</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleDismissTagUndo}
+            aria-label="通知を閉じる"
+            className="shrink-0 rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white transition-colors"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       <DeleteCharacterModal
         impact={pendingDeleteCharImpact}
         activeMode={activeMode}
@@ -4479,6 +4669,20 @@ export default function App() {
         onCreateSnapshot={() => void handleCreateManualSnapshot()}
         onRestoreSnapshot={(snap) => void handleRestoreSnapshot(snap)}
         onDeleteSnapshot={(id) => void handleDeleteSnapshot(id)}
+      />
+
+      <TagManagerModal
+        isOpen={isTagManagerOpen}
+        workspace={workspace}
+        activeMode={activeMode}
+        undoSnapshot={tagUndoSnapshot}
+        onClose={handleCloseTagManager}
+        onReplaceTags={handleReplaceProjectTags}
+        onDeleteTags={handleDeleteProjectTags}
+        onUndo={handleUndoTagMutation}
+        onDismissUndo={handleDismissTagUndo}
+        onJumpToUsage={handleJumpToTagUsage}
+        onFilterByTagInSidebar={handleReverseFilterByTag}
       />
 
       <MangaExportModal

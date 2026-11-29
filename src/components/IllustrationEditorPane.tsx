@@ -65,8 +65,10 @@ import {
   type ImageExportFormat,
 } from '../utils/imageExportEngine';
 import { getIllustrationFilename, sanitizeFilename } from '../utils/storageManager';
+import type { TagCloudItem } from '../utils/tagCloudUtils';
 import { ImageLightboxModal } from './CharacterImageGallery';
 import type { ImageExportModalPreset } from './ImageAssetExportModal';
+import { TagEditorBar } from './TagEditorBar';
 
 type DetailTab = 'spec' | 'links' | 'progress';
 
@@ -78,6 +80,8 @@ interface IllustrationEditorPaneProps {
   worldSettings: WorldSettingData[];
   scenes: SceneData[];
   ideas: IdeaNoteData[];
+  tagSuggestions?: TagCloudItem[];
+  onFilterByTag?: (tag: string) => void;
   onChange: (updated: IllustrationAssetData) => void;
   onDelete: (id: string) => void;
   onOpenBoard: () => void;
@@ -127,6 +131,8 @@ export const IllustrationEditorPane: React.FC<IllustrationEditorPaneProps> = ({
   worldSettings,
   scenes,
   ideas,
+  tagSuggestions = [],
+  onFilterByTag,
   onChange,
   onDelete,
   onOpenBoard,
@@ -146,7 +152,6 @@ export const IllustrationEditorPane: React.FC<IllustrationEditorPaneProps> = ({
   const [isEditingFilename, setIsEditingFilename] = useState(false);
   const [filenameDraft, setFilenameDraft] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [tagDraft, setTagDraft] = useState('');
   const [newSwatchHex, setNewSwatchHex] = useState('#6366f1');
   const [newSwatchLabel, setNewSwatchLabel] = useState('');
   const [isDraggingImage, setIsDraggingImage] = useState(false);
@@ -341,13 +346,6 @@ export const IllustrationEditorPane: React.FC<IllustrationEditorPaneProps> = ({
     } catch {
       showToast('クリップボードへのコピーに失敗しました');
     }
-  };
-
-  const handleAddTag = () => {
-    const cleaned = tagDraft.trim().replace(/^#/, '');
-    if (!cleaned) return;
-    touchUpdate({ tags: Array.from(new Set([...(illustration.tags ?? []), cleaned])) });
-    setTagDraft('');
   };
 
   const toggleIdInList = (
@@ -1006,46 +1004,20 @@ export const IllustrationEditorPane: React.FC<IllustrationEditorPaneProps> = ({
                       />
                     </label>
 
-                    {/* Tags */}
+                    {/* Tags (Options 3 & 4) */}
                     <div className="space-y-1.5 pt-1">
                       <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600">
                         <Tag className="h-3 w-3 text-slate-400" />
                         タグ
                       </span>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {(illustration.tags ?? []).map((tag) => (
-                          <span
-                            key={tag}
-                            className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] text-slate-700"
-                          >
-                            <span>#{tag}</span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                touchUpdate({
-                                  tags: (illustration.tags ?? []).filter((t) => t !== tag),
-                                })
-                              }
-                              className="text-slate-400 hover:text-rose-600"
-                            >
-                              <X className="h-2.5 w-2.5" />
-                            </button>
-                          </span>
-                        ))}
-                        <input
-                          type="text"
-                          value={tagDraft}
-                          onChange={(e) => setTagDraft(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              handleAddTag();
-                            }
-                          }}
-                          placeholder="タグ追加..."
-                          className="w-24 rounded border border-dashed border-slate-300 px-1.5 py-0.5 text-[11px] focus:border-violet-400 focus:outline-none"
-                        />
-                      </div>
+                      <TagEditorBar
+                        tags={illustration.tags}
+                        onChangeTags={(nextTags) => touchUpdate({ tags: nextTags })}
+                        suggestions={tagSuggestions}
+                        onFilterByTag={onFilterByTag}
+                        accent={isAdult ? 'rose' : 'violet'}
+                        placeholder="タグを追加..."
+                      />
                     </div>
                   </div>
                 )}

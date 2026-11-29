@@ -388,11 +388,13 @@ export function normalizeWorkspace(raw: ScenarioWorkspace): ScenarioWorkspace {
       sceneFolderSet.add(cleanFolder);
       orderedSceneFolders.push(cleanFolder);
     }
+    const normalizedSceneTags = normalizeIdeaTags(s.tags);
     return {
       ...s,
       filename: getSceneFilename(s),
       folder: cleanFolder || undefined,
       characters: Array.isArray(s.characters) ? s.characters : [],
+      tags: normalizedSceneTags.length > 0 ? normalizedSceneTags : undefined,
       images: normalizeReferenceImages(s.images, MAX_SCENE_IMAGES),
       mangaNamePages: normalizeMangaNamePages(s.mangaNamePages),
       format: s.format === 'manga' ? ('manga' as const) : undefined,
@@ -575,6 +577,7 @@ export function normalizeWorkspace(raw: ScenarioWorkspace): ScenarioWorkspace {
     const adultNote = typeof w.adultNote === 'string' ? w.adultNote : '';
     const enableAdultNote = Boolean(w.enableAdultNote || adultNote.trim().length > 0);
     const normalizedImages = normalizeReferenceImages(w.images);
+    const normalizedTags = normalizeIdeaTags(w.tags);
 
     return {
       id: w.id,
@@ -589,6 +592,7 @@ export function normalizeWorkspace(raw: ScenarioWorkspace): ScenarioWorkspace {
       enableAdultNote,
       adultNote,
       relatedCharacterIds,
+      ...(normalizedTags.length > 0 ? { tags: normalizedTags } : {}),
     };
   });
 

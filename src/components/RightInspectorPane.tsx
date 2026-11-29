@@ -56,6 +56,13 @@ import {
 } from '../utils/scenarioEngine';
 import { ImageLightboxModal } from './CharacterImageGallery';
 import { UsageGuideTab } from './UsageGuideTab';
+import {
+  buildTagCloudItems,
+  matchesSelectedTags,
+  toggleTagInSelection,
+  type TagMatchMode,
+} from '../utils/tagCloudUtils';
+import { TagCloud } from './TagCloud';
 
 type InspectorTab = 'reference' | 'proofread' | 'guide';
 
@@ -76,6 +83,7 @@ interface RightInspectorPaneProps {
   onOpenIdea?: (ideaId: string) => void;
   onOpenIllustration?: (illustrationId: string) => void;
   onOpenIllustrationBoard?: () => void;
+  onFilterByTag?: (tag: string) => void;
   isOverlay?: boolean;
   onClose?: () => void;
 }
@@ -97,6 +105,7 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
   onOpenIdea,
   onOpenIllustration,
   onOpenIllustrationBoard,
+  onFilterByTag,
   isOverlay = false,
   onClose,
 }) => {
@@ -107,11 +116,15 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
   const [manualCharId, setManualCharId] = useState<string>('');
   const [selectedWorldFolderFilter, setSelectedWorldFolderFilter] = useState<string>('__all__');
   const [worldSearchQuery, setWorldSearchQuery] = useState<string>('');
+  const [selectedWorldTags, setSelectedWorldTags] = useState<string[]>([]);
+  const [worldTagMatchMode, setWorldTagMatchMode] = useState<TagMatchMode>('and');
   const [selectedWorldId, setSelectedWorldId] = useState<string>('');
   const [selectedIdeaFolderFilter, setSelectedIdeaFolderFilter] = useState<string>('__all__');
   const [selectedIdeaStatusFilter, setSelectedIdeaStatusFilter] = useState<'all' | IdeaStatus>('all');
   const [selectedIdeaKindFilter, setSelectedIdeaKindFilter] = useState<'all' | IdeaKind>('all');
   const [ideaSearchQuery, setIdeaSearchQuery] = useState<string>('');
+  const [selectedIdeaTags, setSelectedIdeaTags] = useState<string[]>([]);
+  const [ideaTagMatchMode, setIdeaTagMatchMode] = useState<TagMatchMode>('and');
   const [selectedIdeaId, setSelectedIdeaId] = useState<string>('');
   const [ideaLightboxIndex, setIdeaLightboxIndex] = useState<number | null>(null);
   const [selectedIllustFolderFilter, setSelectedIllustFolderFilter] = useState<string>('__all__');
@@ -119,6 +132,8 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
     'all' | IllustrationAssetStatus
   >('all');
   const [illustSearchQuery, setIllustSearchQuery] = useState<string>('');
+  const [selectedIllustTags, setSelectedIllustTags] = useState<string[]>([]);
+  const [illustTagMatchMode, setIllustTagMatchMode] = useState<TagMatchMode>('and');
   const [selectedIllustId, setSelectedIllustId] = useState<string>('');
   const [selectedIllustImageIdx, setSelectedIllustImageIdx] = useState<number>(0);
   const [illustLightboxIndex, setIllustLightboxIndex] = useState<number | null>(null);
@@ -179,6 +194,11 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
     }
   }, [visibleCharImages.length, selectedImageIdx]);
 
+  const worldTagItems = useMemo(
+    () => buildTagCloudItems(worldSettings.map((w) => w.tags)),
+    [worldSettings]
+  );
+
   const filteredWorldSettings = useMemo(() => {
     const q = worldSearchQuery.trim().toLowerCase();
     return worldSettings.filter((w) => {
@@ -190,16 +210,26 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
       ) {
         return false;
       }
+      if (!matchesSelectedTags(w.tags, selectedWorldTags, worldTagMatchMode)) {
+        return false;
+      }
       if (!q) return true;
       return (
         w.name.toLowerCase().includes(q) ||
         (w.ruby ?? '').toLowerCase().includes(q) ||
         w.summary.toLowerCase().includes(q) ||
         w.details.toLowerCase().includes(q) ||
+        (w.tags ?? []).some((t) => t.toLowerCase().includes(q)) ||
         w.id.toLowerCase().includes(q)
       );
     });
-  }, [worldSettings, selectedWorldFolderFilter, worldSearchQuery]);
+  }, [
+    worldSettings,
+    selectedWorldFolderFilter,
+    worldSearchQuery,
+    selectedWorldTags,
+    worldTagMatchMode,
+  ]);
 
   const activeWorldItem = useMemo(() => {
     if (filteredWorldSettings.length === 0) return null;
@@ -274,6 +304,11 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
     return items;
   }, [activeWorldItem, isAdult]);
 
+  const ideaTagItems = useMemo(
+    () => buildTagCloudItems(ideas.map((item) => item.tags)),
+    [ideas]
+  );
+
   const filteredIdeas = useMemo(() => {
     const q = ideaSearchQuery.trim().toLowerCase();
     return ideas.filter((item) => {
@@ -292,6 +327,9 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
       if (selectedIdeaKindFilter !== 'all' && itemKind !== selectedIdeaKindFilter) {
         return false;
       }
+      if (!matchesSelectedTags(item.tags, selectedIdeaTags, ideaTagMatchMode)) {
+        return false;
+      }
       if (!q) return true;
       return (
         item.title.toLowerCase().includes(q) ||
@@ -306,6 +344,8 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
     selectedIdeaStatusFilter,
     selectedIdeaKindFilter,
     ideaSearchQuery,
+    selectedIdeaTags,
+    ideaTagMatchMode,
   ]);
 
   const activeIdeaItem = useMemo(() => {
@@ -322,6 +362,11 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
     [illustrations, activeMode]
   );
 
+  const illustTagItems = useMemo(
+    () => buildTagCloudItems(visibleIllustrationsInMode.map((item) => item.tags)),
+    [visibleIllustrationsInMode]
+  );
+
   const filteredIllustrations = useMemo(() => {
     const q = illustSearchQuery.trim().toLowerCase();
     return visibleIllustrationsInMode.filter((item) => {
@@ -334,6 +379,9 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
         return false;
       }
       if (selectedIllustStatusFilter !== 'all' && item.status !== selectedIllustStatusFilter) {
+        return false;
+      }
+      if (!matchesSelectedTags(item.tags, selectedIllustTags, illustTagMatchMode)) {
         return false;
       }
       if (!q) return true;
@@ -350,6 +398,8 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
     selectedIllustFolderFilter,
     selectedIllustStatusFilter,
     illustSearchQuery,
+    selectedIllustTags,
+    illustTagMatchMode,
   ]);
 
   const activeIllustItem = useMemo(() => {
@@ -808,6 +858,26 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
                       </button>
                     )}
                   </div>
+                  {(illustTagItems.length > 0 || selectedIllustTags.length > 0) && (
+                    <div className="border-t border-slate-100 pt-1.5">
+                      <TagCloud
+                        items={illustTagItems}
+                        selectedTags={selectedIllustTags}
+                        matchMode={illustTagMatchMode}
+                        onToggleTag={(tag) =>
+                          setSelectedIllustTags((prev) => toggleTagInSelection(prev, tag))
+                        }
+                        onChangeMatchMode={setIllustTagMatchMode}
+                        onClear={() => setSelectedIllustTags([])}
+                        activeMode={activeMode}
+                        compact
+                        maxVisible={8}
+                        collapsible
+                        defaultOpen={false}
+                        totalMatchedCount={filteredIllustrations.length}
+                      />
+                    </div>
+                  )}
                   {filteredIllustrations.length > 0 && (
                     <select
                       value={activeIllustItem?.id ?? ''}
@@ -1020,14 +1090,26 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
 
                     {(activeIllustItem.tags ?? []).length > 0 && (
                       <div className="flex flex-wrap gap-1">
-                        {(activeIllustItem.tags ?? []).map((tag) => (
-                          <span
-                            key={tag}
-                            className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600"
-                          >
-                            #{tag}
-                          </span>
-                        ))}
+                        {(activeIllustItem.tags ?? []).map((tag) =>
+                          onFilterByTag ? (
+                            <button
+                              key={tag}
+                              type="button"
+                              onClick={() => onFilterByTag(tag)}
+                              title={`「#${tag}」で左ツリーを横断絞り込み`}
+                              className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600 transition-colors hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900"
+                            >
+                              #{tag}
+                            </button>
+                          ) : (
+                            <span
+                              key={tag}
+                              className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600"
+                            >
+                              #{tag}
+                            </span>
+                          )
+                        )}
                       </div>
                     )}
                   </div>
@@ -1096,6 +1178,26 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
                     aria-label="アイディアをキーワード検索"
                     className="w-full rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-800 placeholder:text-slate-400 focus:border-slate-400 focus:bg-white focus:outline-none"
                   />
+                  {(ideaTagItems.length > 0 || selectedIdeaTags.length > 0) && (
+                    <div className="border-t border-slate-100 pt-1.5">
+                      <TagCloud
+                        items={ideaTagItems}
+                        selectedTags={selectedIdeaTags}
+                        matchMode={ideaTagMatchMode}
+                        onToggleTag={(tag) =>
+                          setSelectedIdeaTags((prev) => toggleTagInSelection(prev, tag))
+                        }
+                        onChangeMatchMode={setIdeaTagMatchMode}
+                        onClear={() => setSelectedIdeaTags([])}
+                        activeMode={activeMode}
+                        compact
+                        maxVisible={8}
+                        collapsible
+                        defaultOpen={false}
+                        totalMatchedCount={filteredIdeas.length}
+                      />
+                    </div>
+                  )}
                   {filteredIdeas.length > 0 && (
                     <select
                       value={activeIdeaItem?.id ?? ''}
@@ -1238,14 +1340,26 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
 
                     {(activeIdeaItem.tags ?? []).length > 0 && (
                       <div className="flex flex-wrap gap-1">
-                        {(activeIdeaItem.tags ?? []).map((tag) => (
-                          <span
-                            key={tag}
-                            className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600"
-                          >
-                            #{tag}
-                          </span>
-                        ))}
+                        {(activeIdeaItem.tags ?? []).map((tag) =>
+                          onFilterByTag ? (
+                            <button
+                              key={tag}
+                              type="button"
+                              onClick={() => onFilterByTag(tag)}
+                              title={`「#${tag}」で左ツリーを横断絞り込み`}
+                              className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600 transition-colors hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900"
+                            >
+                              #{tag}
+                            </button>
+                          ) : (
+                            <span
+                              key={tag}
+                              className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600"
+                            >
+                              #{tag}
+                            </span>
+                          )
+                        )}
                       </div>
                     )}
 
@@ -1344,9 +1458,29 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
                     type="text"
                     value={worldSearchQuery}
                     onChange={(e) => setWorldSearchQuery(e.target.value)}
-                    placeholder="名称・概要・本文で絞り込み..."
+                    placeholder="名称・概要・本文・タグで絞り込み..."
                     className="w-full rounded border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-800 focus:border-slate-400 focus:outline-none"
                   />
+                  {(worldTagItems.length > 0 || selectedWorldTags.length > 0) && (
+                    <div className="border-t border-slate-100 pt-1.5">
+                      <TagCloud
+                        items={worldTagItems}
+                        selectedTags={selectedWorldTags}
+                        matchMode={worldTagMatchMode}
+                        onToggleTag={(tag) =>
+                          setSelectedWorldTags((prev) => toggleTagInSelection(prev, tag))
+                        }
+                        onChangeMatchMode={setWorldTagMatchMode}
+                        onClear={() => setSelectedWorldTags([])}
+                        activeMode={activeMode}
+                        compact
+                        maxVisible={8}
+                        collapsible
+                        defaultOpen={false}
+                        totalMatchedCount={filteredWorldSettings.length}
+                      />
+                    </div>
+                  )}
 
                   {filteredWorldSettings.length > 0 && (
                     <div className="max-h-36 overflow-y-auto space-y-0.5 border-t border-slate-100 pt-1.5">
@@ -1395,6 +1529,30 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
                         </div>
                         {activeWorldItem.ruby && (
                           <div className="text-[11px] text-slate-400">{activeWorldItem.ruby}</div>
+                        )}
+                        {(activeWorldItem.tags ?? []).length > 0 && (
+                          <div className="mt-1.5 flex flex-wrap gap-1">
+                            {(activeWorldItem.tags ?? []).map((tag) =>
+                              onFilterByTag ? (
+                                <button
+                                  key={tag}
+                                  type="button"
+                                  onClick={() => onFilterByTag(tag)}
+                                  title={`「#${tag}」で左ツリーを横断絞り込み`}
+                                  className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600 transition-colors hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900"
+                                >
+                                  #{tag}
+                                </button>
+                              ) : (
+                                <span
+                                  key={tag}
+                                  className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600"
+                                >
+                                  #{tag}
+                                </span>
+                              )
+                            )}
+                          </div>
                         )}
                       </div>
 

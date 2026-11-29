@@ -12,6 +12,7 @@ import {
   PanelRight,
   RotateCcw,
   ShieldAlert,
+  Tag,
   Unlink,
 } from 'lucide-react';
 import type { ActiveMode, SaveStatus } from '../types/scenario';
@@ -42,6 +43,8 @@ interface HeaderBarProps {
   onOpenImageExport?: () => void;
   historyCount: number;
   onOpenHistory: () => void;
+  tagCount?: number;
+  onOpenTagManager?: () => void;
   leftPaneOpen: boolean;
   rightPaneOpen: boolean;
   onToggleLeftPane: () => void;
@@ -71,6 +74,8 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   onOpenImageExport,
   historyCount,
   onOpenHistory,
+  tagCount = 0,
+  onOpenTagManager,
   leftPaneOpen,
   rightPaneOpen,
   onToggleLeftPane,
@@ -314,6 +319,25 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               {historyCount}/{MAX_HISTORY_SNAPSHOTS}
             </span>
           </button>
+
+          {onOpenTagManager && (
+            <button
+              type="button"
+              onClick={() => {
+                setProjectMenuOpen(false);
+                onOpenTagManager();
+              }}
+              className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50"
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <Tag className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+                <span className="truncate">タグ管理マネージャー（検索・置換）...</span>
+              </span>
+              <span className="font-code text-[10px] text-slate-400 tabular-nums shrink-0">
+                {tagCount}
+              </span>
+            </button>
+          )}
 
           <div className="my-1 border-t border-slate-100" />
 

@@ -18,7 +18,9 @@ import type {
   WorldSettingData,
 } from '../types/scenario';
 import { getWorldFilename } from '../utils/storageManager';
+import type { TagCloudItem } from '../utils/tagCloudUtils';
 import { ReferenceImageGallery } from './CharacterImageGallery';
+import { TagEditorBar } from './TagEditorBar';
 
 interface AutoGrowTextareaProps {
   value: string;
@@ -111,6 +113,8 @@ interface WorldEditorPaneProps {
   worldFolders: string[];
   characters: CharacterData[];
   activeMode: ActiveMode;
+  tagSuggestions?: TagCloudItem[];
+  onFilterByTag?: (tag: string) => void;
   onUpdateWorldSetting: (updated: WorldSettingData) => void;
   onDeleteWorldSetting: (id: string) => void;
   onMoveWorldToFolder: (worldId: string, folder?: string) => void;
@@ -123,6 +127,8 @@ export const WorldEditorPane: React.FC<WorldEditorPaneProps> = ({
   worldFolders,
   characters,
   activeMode,
+  tagSuggestions = [],
+  onFilterByTag,
   onUpdateWorldSetting,
   onDeleteWorldSetting,
   onMoveWorldToFolder,
@@ -467,6 +473,23 @@ export const WorldEditorPane: React.FC<WorldEditorPaneProps> = ({
           {filenameError && (
             <p className="text-[11px] font-medium text-rose-600">{filenameError}</p>
           )}
+
+          {/* Tags row (対象案② + Options 3 & 4) */}
+          <div className="pt-0.5">
+            <TagEditorBar
+              tags={worldItem.tags}
+              onChangeTags={(nextTags) =>
+                onUpdateWorldSetting({
+                  ...worldItem,
+                  tags: nextTags.length > 0 ? nextTags : undefined,
+                })
+              }
+              suggestions={tagSuggestions}
+              onFilterByTag={onFilterByTag}
+              accent={isAdult ? 'rose' : 'slate'}
+              placeholder="タグを追加（例: 第1章, 禁忌）..."
+            />
+          </div>
         </div>
 
         {/* Section 1: 基本設定 */}

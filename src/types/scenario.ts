@@ -297,6 +297,7 @@ export interface SceneData {
   visibility: VisibilityType;
   characters: string[];
   body: string;
+  tags?: string[];
   images?: ReferenceImage[];
   mangaNamePages?: MangaNamePageAsset[];
   format?: SceneFormat;
@@ -333,6 +334,7 @@ export interface WorldSettingData {
   enableAdultNote?: boolean;
   adultNote?: string;
   relatedCharacterIds?: string[];
+  tags?: string[];
 }
 
 export type IdeaStatus = 'spark' | 'drafting' | 'adopted';
