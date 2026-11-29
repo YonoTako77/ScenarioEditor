@@ -19,9 +19,9 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: base,
-          name: 'Kotonoha Script — シナリオ制作ワークスペース',
-          short_name: 'Kotonoha',
-          description: '人力執筆メインのローカルファースト・ノベル＆ゲームシナリオ制作ワークスペース',
+          name: 'FolioCraft — ノベル・マンガ脚本・イラスト統合制作スタジオ',
+          short_name: 'FolioCraft',
+          description: '人力執筆メインのローカルファースト・ノベル・マンガ脚本・イラスト統合制作スタジオ',
           theme_color: '#334155',
           background_color: '#f8fafc',
           display: 'standalone',

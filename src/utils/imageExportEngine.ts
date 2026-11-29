@@ -912,7 +912,7 @@ export async function exportImageAssetsAsZip(
 
   const prepared = await prepareExportFiles(params);
   const zipBlob = createZipBlob(prepared.files);
-  const safeProj = sanitizeExportPathSegment(projectTitle, 'kotonoha');
+  const safeProj = sanitizeExportPathSegment(projectTitle, 'foliocraft');
   const modeSuffix = activeMode === 'adult' ? '_r18' : '_normal';
   const dateStamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   const zipFilename = `${safeProj}_images${modeSuffix}_${dateStamp}.zip`;
@@ -981,7 +981,7 @@ export async function exportImageAssetsToLocalDirectory(
   }
 
   const prepared = await prepareExportFiles(params);
-  const safeProj = sanitizeExportPathSegment(params.projectTitle, 'kotonoha');
+  const safeProj = sanitizeExportPathSegment(params.projectTitle, 'foliocraft');
   const dateStamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   const bundleFolderName = `${safeProj}_images_${dateStamp}`;
   const targetDir = await pickedDir.getDirectoryHandle(bundleFolderName, { create: true });

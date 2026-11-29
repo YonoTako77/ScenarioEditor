@@ -172,7 +172,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           isAdult ? 'text-rose-700' : 'text-slate-600'
         }`}
       >
-        Kotonoha
+        FolioCraft
       </span>
       <span className="hidden sm:inline text-slate-300 select-none" aria-hidden="true">
         /

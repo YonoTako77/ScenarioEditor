@@ -64,7 +64,7 @@ async function startServer() {
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Kotonoha Script server listening on http://localhost:${PORT}`);
+    console.log(`FolioCraft server listening on http://localhost:${PORT}`);
   });
 }
 
