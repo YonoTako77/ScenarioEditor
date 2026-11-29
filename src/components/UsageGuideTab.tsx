@@ -5,8 +5,10 @@ import {
   FolderTree,
   Globe,
   HardDrive,
+  Image as ImageIcon,
   Keyboard,
   LayoutPanelTop,
+  Lightbulb,
   ListChecks,
   Search,
   Sliders,
@@ -40,10 +42,13 @@ interface GuideSection {
 }
 
 const SCREEN_LABEL: Record<SelectedItem['type'], string> = {
+  idea: 'アイディア編集中',
   scene: 'シーン編集中',
   character: 'キャラ編集中',
   world: '世界観編集中',
   plot: 'プロット編集中',
+  illustration: 'イラスト編集中',
+  'illustration-board': 'イラスト進行ボード表示中',
 };
 
 export const UsageGuideTab: React.FC<UsageGuideTabProps> = ({
@@ -141,6 +146,76 @@ export const UsageGuideTab: React.FC<UsageGuideTabProps> = ({
         ],
       },
       {
+        id: 'ideas',
+        title: 'アイディア・着想メモ（ideas/）',
+        shortLabel: 'アイディア',
+        relatedScreen: 'idea',
+        icon: Lightbulb,
+        entries: [
+          {
+            title: '思いつきを自由に書き連ねて具体化する',
+            body: '左ツリー最上部の「ideas/」では、見出し（#）・箇条書き（-）・チェックリスト（- [ ]）を使った自由なブレインストーミングができます。「書く／分割／確認」モードを切り替えられ、確認モードではチェックボックスをクリックして進捗を管理できます。',
+            keywords: ['アイディア', 'ブレインストーミング', 'メモ', '着想', 'Markdown', 'チェックリスト'],
+          },
+          {
+            title: 'テンプレート挿入と「本編へ送る」',
+            body: '何から書くか迷ったときは右上の「テンプレート挿入」から骨子を挿入できます。形になった文章（または選択中の箇所）は「本編へ送る」からワンクリックでプロットカード・新規シーン・世界観設定・キャラクターへ起こせます。',
+            keywords: ['テンプレート', '本編へ送る', 'プロット', 'シーン', '昇格', '展開'],
+          },
+          {
+            title: 'イラスト制作のアイディア出し（イラスト案モード）',
+            body: '左ツリーのパレットボタン、または編集ヘッダーの「テキストメモ／イラスト案」切替でイラスト企画ボードを開けます。用途・比率・登場キャラ＆世界観の紐付け、構図・光・配色のクイック入力、最大10枚の参考画像（ドラッグ＆ドロップや Ctrl+V 貼付対応）と内蔵ラフスケッチ描画が使えます。「仕様書を本文へ展開」「作画チェックリストを挿入」でキャラの容姿・衣装設定を自動反映でき、登録した画像は個別PNGダウンロードや「画像を書き出し」から一括出力できます。画像は .images.json に分離保存されます。',
+            keywords: [
+              'イラスト',
+              'ラフ',
+              'スケッチ',
+              '配色',
+              '構図',
+              '参考画像',
+              '発注書',
+              '立ち絵',
+              '表紙',
+              'スチル',
+              '書き出し',
+            ],
+          },
+          {
+            title: '本編執筆中の参照と安全な保存',
+            body: 'アイディアはフォルダ分けやステータス（着想中／整理中／採用済み）・タグで整理でき、右パネル「設定参照 → アイディア」からシーン執筆中に見返したり本文へ挿入したりできます。PCフォルダ連携時は ideas/ 配下に .md（画像は .images.json）形式で保存され、本編テキストやマンガ書き出しには混ざりません。',
+            keywords: ['参照', 'タグ', 'ステータス', 'フォルダ', '書き出し', '保存'],
+          },
+        ],
+      },
+      {
+        id: 'illustrations',
+        title: 'イラスト管理・進行ボード（illustrations/）',
+        shortLabel: 'イラスト管理',
+        relatedScreen: 'illustration',
+        icon: ImageIcon,
+        entries: [
+          {
+            title: '一覧・進行ボードで制作状況をひと目で把握',
+            body: '左ツリー下部の「illustrations/ → 一覧・進行ボード」では、表紙・挿絵・立ち絵・スチルなどの完成率や工程別件数（未着手／ラフ／線画／着彩／確認中／完成）を集計し、グリッド表示と進行表テーブルを切り替えて管理できます。画像ファイル（PNG/JPG/WebP/GIF）を直接ドラッグ＆ドロップするだけでイラスト項目をまとめて登録でき、進行表は Markdown / CSV で書き出せます。',
+            keywords: ['イラスト管理', '進行ボード', '進捗', '一覧', 'グリッド', 'テーブル', 'CSV', 'Markdown', 'ドラッグ'],
+          },
+          {
+            title: '差分・一般/R18の切替とシーン本文への差し込み',
+            body: '1項目につき最大12枚の画像（メイン画像・表情や衣装差分・一般/R18差分）を登録でき、Ctrl+V でのクリップボード貼付や個別保存（PNG / JPEG / 元の形式）にも対応しています。登録した画像はシーンの「画像挿入」や右パネル「設定参照 → イラスト」から `[IMG: illust:...]` タグで本文へ差し込め、一般用／R18モードに応じて表示が自動で切り替わります。',
+            keywords: ['差分', 'R18', '一般差替', '画像挿入', 'IMG', 'ダウンロード', '設定参照'],
+          },
+          {
+            title: '画像アセットの一括書き出し・一覧シート（PNG）',
+            body: 'ヘッダーの「書き出し → アイディア・イラスト画像を一括書き出し」、イラスト進行ボードの「書き出し」、または各イラスト詳細の「全差分を書き出し」から専用モーダルを開けます。PNG / JPEG / 元の形式への変換、階層フォルダ構成／フラット連番の切替、制作仕様書 Markdown・一覧コンタクトシート（PNG）の同梱に対応し、Chrome / Edge ではPCのローカルフォルダへ直接書き出し、その他のブラウザではZIP形式でまとめて保存できます。一般用モードでは R18専用画像は自動的に除外されます。',
+            keywords: ['画像書き出し', 'ZIP', 'フォルダ書き出し', 'PNG', 'JPEG', 'コンタクトシート', '一覧シート', 'R18', '仕様書同梱'],
+          },
+          {
+            title: 'アイディアからの登録と仕様・発注書コピー',
+            body: 'ideas/ のイラスト案から「本編へ送る → イラスト管理へ登録」を選ぶと、用途・サイズ・配色・登場キャラ・参考画像を引き継いで本番アセット化できます。編集画面では元データ（.clip / .psd 等）の保管場所メモや工程チェックリストを管理でき、「仕様・発注書をコピー」でキャラ設定を自動反映した発注テキストをすぐ作成できます。',
+            keywords: ['本編へ送る', '発注書', '仕様書', '元データ', 'clip', 'psd', 'チェックリスト'],
+          },
+        ],
+      },
+      {
         id: 'scene-writing',
         title: 'ノベル執筆・ショートカット・画面表示',
         shortLabel: 'ノベル執筆',
@@ -184,8 +259,8 @@ export const UsageGuideTab: React.FC<UsageGuideTabProps> = ({
             keywords: ['マンガ', '漫画', '脚本', 'ページ', 'コマ', '切替', 'テンプレート'],
           },
           {
-            title: '4つの編集ビューを使い分ける',
-            body: 'マンガ脚本では用途に合わせて4つの画面を行き来でき、どれを編集しても自動で中身が連動します。',
+            title: '5つの編集ビューを使い分ける',
+            body: 'マンガ脚本では用途に合わせて5つの画面を行き来でき、どれを編集しても自動で中身が連動します。',
             steps: [
               {
                 step: '1',
@@ -197,22 +272,33 @@ export const UsageGuideTab: React.FC<UsageGuideTabProps> = ({
                 step: '2',
                 title: '台割（見開き）',
                 detail:
-                  '右綴じ／左綴じの見開きペアでページ構成を一覧できます。ページのドラッグ並び替えや、4の倍数・8の倍数ページ数の目安確認、各ページへのジャンプが行えます。',
+                  '右綴じ／左綴じの見開きペアでページ構成とネームサムネイルを一覧できます。ページのドラッグ並び替えや、4の倍数・8の倍数ページ数の目安確認、ネーム編集へのジャンプが行えます。',
               },
               {
                 step: '3',
+                title: 'ネーム（作画・見開き通し読み）',
+                detail:
+                  'B5縦比率のキャンバス上でペン・トーン・枠線・コマ割りガイドを使ってネームを描画し、脚本セリフの縦書きフキダシ配置や見開き通し読み（←/→キーでページ送り）が行えます。',
+              },
+              {
+                step: '4',
                 title: 'テキスト編集',
                 detail:
                   '文章だけで一気に書きたいときに使います。見出し（## P1 / ### コマ1）形式で書いた内容がそのまま構造編集や台割に反映されます。',
               },
               {
-                step: '4',
+                step: '5',
                 title: '展開プレビュー',
                 detail:
                   '一般用／R18モードやキャラ呼び方の差し替え結果を反映した脚本（添付画像つき）・写植テキストをその場で確認できます。',
               },
             ],
-            keywords: ['構造編集', '台割', '見開き', '右綴じ', '左綴じ', 'めくり', '4の倍数', 'テキスト編集', 'プレビュー', '参考画像'],
+            keywords: ['構造編集', '台割', '見開き', 'ネーム', '右綴じ', '左綴じ', 'めくり', '4の倍数', 'テキスト編集', 'プレビュー', '参考画像'],
+          },
+          {
+            title: 'ネーム制作・ideas/下敷き・原稿登録・シート書き出し',
+            body: '「ネーム」ビューでは ideas/（イラスト案）やイラスト管理・キャラ設定画を半透明の「下敷き」としてトレスでき、PC画像のドラッグ＆ドロップや Ctrl+V 貼付にも対応します。描いたネームは「原稿管理へ登録」から illustrations/ へ1ページずつ／一括で清書・進行管理用アセットとして登録でき、「ネーム書き出し」から単ページPNG・見開き一覧シートPNG・印刷/PDF用ネームシートを出力できます。ideas/ 側の「本編へ送る」からも指定マンガ脚本の任意ページへ直接送れます。',
+            keywords: ['ネーム', '下敷き', 'トレス', 'フキダシ', '見開き通し読み', '原稿管理', 'イラスト管理', 'PNG', '印刷', 'PDF', 'シート'],
           },
           {
             title: 'クリスタ写植コピー・作画共有用の書き出し',
@@ -393,6 +479,7 @@ export const UsageGuideTab: React.FC<UsageGuideTabProps> = ({
 
   const [query, setQuery] = useState('');
   const [openIds, setOpenIds] = useState<Record<string, boolean>>(() => ({
+    ideas: selectedItemType === 'idea',
     'scene-writing': selectedItemType === 'scene',
     characters: selectedItemType === 'character',
     'world-settings': selectedItemType === 'world',
@@ -402,13 +489,15 @@ export const UsageGuideTab: React.FC<UsageGuideTabProps> = ({
   // Auto-expand the primary section matching the currently active editor screen
   useEffect(() => {
     const primaryId =
-      selectedItemType === 'scene'
-        ? 'scene-writing'
-        : selectedItemType === 'character'
-          ? 'characters'
-          : selectedItemType === 'world'
-            ? 'world-settings'
-            : 'plots-folders';
+      selectedItemType === 'idea'
+        ? 'ideas'
+        : selectedItemType === 'scene'
+          ? 'scene-writing'
+          : selectedItemType === 'character'
+            ? 'characters'
+            : selectedItemType === 'world'
+              ? 'world-settings'
+              : 'plots-folders';
     setOpenIds((prev) => ({ ...prev, [primaryId]: true }));
   }, [selectedItemType]);
 

@@ -11,8 +11,11 @@ import {
   Folder,
   FolderPlus,
   GripVertical,
+  Image as ImageIcon,
   LayoutGrid,
+  Lightbulb,
   Link2,
+  Palette,
   Pencil,
   Plus,
   Trash2,
@@ -22,6 +25,9 @@ import {
 import type {
   ActiveMode,
   CharacterData,
+  IdeaKind,
+  IdeaNoteData,
+  IllustrationAssetData,
   PlotData,
   PlotScope,
   SceneData,
@@ -30,8 +36,12 @@ import type {
   WorldSettingData,
 } from '../types/scenario';
 import type { ImportEntityType, ImportNotification } from '../utils/fileImporter';
+import { IDEA_STATUS_META } from '../utils/ideaUtils';
+import { ILLUSTRATION_ASSET_STATUS_META } from '../utils/illustrationUtils';
 import {
   getCharacterFilename,
+  getIdeaFilename,
+  getIllustrationFilename,
   getPlotFilename,
   getSceneFilename,
   getWorldFilename,
@@ -39,6 +49,8 @@ import {
 
 interface LeftTreePaneProps {
   activeMode: ActiveMode;
+  ideas: IdeaNoteData[];
+  ideaFolders: string[];
   characters: CharacterData[];
   characterFolders: string[];
   worldSettings: WorldSettingData[];
@@ -46,8 +58,26 @@ interface LeftTreePaneProps {
   plots: PlotData[];
   scenes: SceneData[];
   sceneFolders: string[];
+  illustrations: IllustrationAssetData[];
+  illustrationFolders: string[];
   selectedItem: SelectedItem;
   onSelect: (item: SelectedItem) => void;
+  onAddIdea: (folder?: string, kind?: IdeaKind) => void;
+  onDeleteIdea: (ideaId: string) => void;
+  onCreateIdeaFolder: (name: string) => { ok: boolean; error?: string };
+  onRenameIdeaFolder: (oldName: string, newName: string) => { ok: boolean; error?: string };
+  onDeleteIdeaFolder: (name: string) => void;
+  onMoveIdeaToFolder: (ideaId: string, folder?: string) => void;
+  onReorderIdea: (
+    sourceIdeaId: string,
+    targetIdeaId: string,
+    side: 'before' | 'after'
+  ) => void;
+  onReorderIdeaFolder: (
+    sourceFolder: string,
+    targetFolder: string,
+    side: 'before' | 'after'
+  ) => void;
   onAddScene: (folder?: string) => void;
   onDeleteScene: (sceneId: string) => void;
   onCreateSceneFolder: (name: string) => { ok: boolean; error?: string };
@@ -99,6 +129,22 @@ interface LeftTreePaneProps {
   onAddPlot: () => void;
   onDeletePlot: (plotId: string) => void;
   onReorderPlot: (sourcePlotId: string, targetPlotId: string, side: 'before' | 'after') => void;
+  onAddIllustration: (folder?: string) => void;
+  onDeleteIllustration: (illustrationId: string) => void;
+  onCreateIllustrationFolder: (name: string) => { ok: boolean; error?: string };
+  onRenameIllustrationFolder: (oldName: string, newName: string) => { ok: boolean; error?: string };
+  onDeleteIllustrationFolder: (name: string) => void;
+  onMoveIllustrationToFolder: (illustrationId: string, folder?: string) => void;
+  onReorderIllustration: (
+    sourceId: string,
+    targetId: string,
+    side: 'before' | 'after'
+  ) => void;
+  onReorderIllustrationFolder: (
+    sourceFolder: string,
+    targetFolder: string,
+    side: 'before' | 'after'
+  ) => void;
   onImportFiles: (type: ImportEntityType, files: FileList | File[], targetFolder?: string) => void;
   importNotification: ImportNotification | null;
   onDismissImportNotification: () => void;
@@ -121,6 +167,8 @@ function getPlotScopeTag(scope?: PlotScope): string {
 
 export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
   activeMode,
+  ideas,
+  ideaFolders,
   characters,
   characterFolders,
   worldSettings,
@@ -128,8 +176,18 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
   plots,
   scenes,
   sceneFolders,
+  illustrations,
+  illustrationFolders,
   selectedItem,
   onSelect,
+  onAddIdea,
+  onDeleteIdea,
+  onCreateIdeaFolder,
+  onRenameIdeaFolder,
+  onDeleteIdeaFolder,
+  onMoveIdeaToFolder,
+  onReorderIdea,
+  onReorderIdeaFolder,
   onAddScene,
   onDeleteScene,
   onCreateSceneFolder,
@@ -157,6 +215,14 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
   onAddPlot,
   onDeletePlot,
   onReorderPlot,
+  onAddIllustration,
+  onDeleteIllustration,
+  onCreateIllustrationFolder,
+  onRenameIllustrationFolder,
+  onDeleteIllustrationFolder,
+  onMoveIllustrationToFolder,
+  onReorderIllustration,
+  onReorderIllustrationFolder,
   onImportFiles,
   importNotification,
   onDismissImportNotification,
@@ -164,14 +230,43 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
   onClose,
 }) => {
   const [openFolders, setOpenFolders] = useState({
+    ideas: true,
     characters: true,
     world: true,
     plots: true,
     scenes: true,
+    illustrations: true,
   });
+  const [closedIdeaSubfolders, setClosedIdeaSubfolders] = useState<Record<string, boolean>>({});
   const [closedCharSubfolders, setClosedCharSubfolders] = useState<Record<string, boolean>>({});
   const [closedWorldSubfolders, setClosedWorldSubfolders] = useState<Record<string, boolean>>({});
   const [closedSceneSubfolders, setClosedSceneSubfolders] = useState<Record<string, boolean>>({});
+  const [closedIllustSubfolders, setClosedIllustSubfolders] = useState<Record<string, boolean>>({});
+
+  // Create idea folder inline state
+  const [isAddingIdeaFolder, setIsAddingIdeaFolder] = useState(false);
+  const [newIdeaFolderName, setNewIdeaFolderName] = useState('');
+  const [ideaFolderError, setIdeaFolderError] = useState<string | null>(null);
+
+  // Rename idea folder inline state
+  const [renamingIdeaFolder, setRenamingIdeaFolder] = useState<string | null>(null);
+  const [ideaRenameDraft, setIdeaRenameDraft] = useState('');
+  const [ideaRenameError, setIdeaRenameError] = useState<string | null>(null);
+
+  // Drag & Drop idea across folders and within folder/root order
+  const [draggingIdeaId, setDraggingIdeaId] = useState<string | null>(null);
+  const [dropTargetIdeaFolder, setDropTargetIdeaFolder] = useState<string | null>(null);
+  const [ideaDropTarget, setIdeaDropTarget] = useState<{
+    ideaId: string;
+    side: 'before' | 'after';
+  } | null>(null);
+
+  // Drag & Drop idea folder display order
+  const [draggingIdeaFolder, setDraggingIdeaFolder] = useState<string | null>(null);
+  const [ideaFolderDropTarget, setIdeaFolderDropTarget] = useState<{
+    folder: string;
+    side: 'before' | 'after';
+  } | null>(null);
 
   // Create character folder inline state
   const [isAddingCharFolder, setIsAddingCharFolder] = useState(false);
@@ -255,8 +350,35 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
     side: 'before' | 'after';
   } | null>(null);
 
+  // Create illustration folder inline state
+  const [isAddingIllustFolder, setIsAddingIllustFolder] = useState(false);
+  const [newIllustFolderName, setNewIllustFolderName] = useState('');
+  const [illustFolderError, setIllustFolderError] = useState<string | null>(null);
+
+  // Rename illustration folder inline state
+  const [renamingIllustFolder, setRenamingIllustFolder] = useState<string | null>(null);
+  const [illustRenameDraft, setIllustRenameDraft] = useState('');
+  const [illustRenameError, setIllustRenameError] = useState<string | null>(null);
+
+  // Drag & Drop illustration across folders and within folder/root order
+  const [draggingIllustId, setDraggingIllustId] = useState<string | null>(null);
+  const [dropTargetIllustFolder, setDropTargetIllustFolder] = useState<string | null>(null);
+  const [illustDropTarget, setIllustDropTarget] = useState<{
+    illustId: string;
+    side: 'before' | 'after';
+  } | null>(null);
+
+  // Drag & Drop illustration folder display order
+  const [draggingIllustFolder, setDraggingIllustFolder] = useState<string | null>(null);
+  const [illustFolderDropTarget, setIllustFolderDropTarget] = useState<{
+    folder: string;
+    side: 'before' | 'after';
+  } | null>(null);
+
   const jsonFileInputRef = useRef<HTMLInputElement>(null);
   const sceneFileInputRef = useRef<HTMLInputElement>(null);
+  const ideaFileInputRef = useRef<HTMLInputElement>(null);
+  const illustFileInputRef = useRef<HTMLInputElement>(null);
   const pendingImportTargetRef = useRef<{ type: ImportEntityType; folder?: string }>({
     type: 'character',
   });
@@ -271,6 +393,10 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
     pendingImportTargetRef.current = { type, folder };
     if (type === 'scene') {
       sceneFileInputRef.current?.click();
+    } else if (type === 'idea') {
+      ideaFileInputRef.current?.click();
+    } else if (type === 'illustration') {
+      illustFileInputRef.current?.click();
     } else {
       jsonFileInputRef.current?.click();
     }
@@ -278,13 +404,17 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
 
   const isExternalFileDrag = (e: React.DragEvent): boolean => {
     if (
+      draggingIdeaId ||
+      draggingIdeaFolder ||
       draggingCharId ||
       draggingCharFolder ||
       draggingWorldId ||
       draggingWorldFolder ||
       draggingPlotId ||
       draggingSceneId ||
-      draggingSceneFolder
+      draggingSceneFolder ||
+      draggingIllustId ||
+      draggingIllustFolder
     ) {
       return false;
     }
@@ -346,6 +476,33 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
     setOpenFolders((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
+  const toggleIdeaSubfolder = (folder: string) => {
+    setClosedIdeaSubfolders((prev) => ({ ...prev, [folder]: !prev[folder] }));
+  };
+
+  const handleCreateIdeaFolderSubmit = () => {
+    const res = onCreateIdeaFolder(newIdeaFolderName);
+    if (!res.ok) {
+      setIdeaFolderError(res.error ?? 'フォルダを作成できませんでした。');
+      return;
+    }
+    setNewIdeaFolderName('');
+    setIdeaFolderError(null);
+    setIsAddingIdeaFolder(false);
+    setOpenFolders((prev) => ({ ...prev, ideas: true }));
+  };
+
+  const handleRenameIdeaFolderSubmit = (oldName: string) => {
+    const res = onRenameIdeaFolder(oldName, ideaRenameDraft);
+    if (!res.ok) {
+      setIdeaRenameError(res.error ?? 'フォルダ名を変更できませんでした。');
+      return;
+    }
+    setRenamingIdeaFolder(null);
+    setIdeaRenameDraft('');
+    setIdeaRenameError(null);
+  };
+
   const toggleCharSubfolder = (folder: string) => {
     setClosedCharSubfolders((prev) => ({ ...prev, [folder]: !prev[folder] }));
   };
@@ -356,6 +513,33 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
 
   const toggleSceneSubfolder = (folder: string) => {
     setClosedSceneSubfolders((prev) => ({ ...prev, [folder]: !prev[folder] }));
+  };
+
+  const toggleIllustSubfolder = (folder: string) => {
+    setClosedIllustSubfolders((prev) => ({ ...prev, [folder]: !prev[folder] }));
+  };
+
+  const handleCreateIllustFolderSubmit = () => {
+    const res = onCreateIllustrationFolder(newIllustFolderName);
+    if (!res.ok) {
+      setIllustFolderError(res.error ?? 'フォルダを作成できませんでした。');
+      return;
+    }
+    setNewIllustFolderName('');
+    setIllustFolderError(null);
+    setIsAddingIllustFolder(false);
+    setOpenFolders((prev) => ({ ...prev, illustrations: true }));
+  };
+
+  const handleRenameIllustFolderSubmit = (oldName: string) => {
+    const res = onRenameIllustrationFolder(oldName, illustRenameDraft);
+    if (!res.ok) {
+      setIllustRenameError(res.error ?? 'フォルダ名を変更できませんでした。');
+      return;
+    }
+    setRenamingIllustFolder(null);
+    setIllustRenameDraft('');
+    setIllustRenameError(null);
   };
 
   const handleCreateWorldFolderSubmit = () => {
@@ -883,6 +1067,316 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
     );
   };
 
+  const rootIdeas = ideas.filter((item) => !item.folder || !ideaFolders.includes(item.folder));
+  const canDragIdea = ideas.length > 1 || ideaFolders.length > 0;
+
+  const renderIdeaRow = (idea: IdeaNoteData) => {
+    const active = selectedItem.type === 'idea' && selectedItem.id === idea.id;
+    const isDragging = draggingIdeaId === idea.id;
+    const isIdeaDropHere = ideaDropTarget?.ideaId === idea.id && !isDragging;
+    const ideaDropSide = isIdeaDropHere ? ideaDropTarget.side : null;
+    const statusMeta = IDEA_STATUS_META[idea.status ?? 'spark'];
+
+    return (
+      <div
+        key={idea.id}
+        data-idea-row
+        onDragOver={(e) => {
+          const isIdeaDrag =
+            Boolean(draggingIdeaId) || e.dataTransfer.types.includes('text/idea-id');
+          if (!isIdeaDrag) return;
+          e.preventDefault();
+          e.stopPropagation();
+          e.dataTransfer.dropEffect = 'move';
+          if (dropTargetIdeaFolder !== null) setDropTargetIdeaFolder(null);
+          if (draggingIdeaId === idea.id) {
+            if (ideaDropTarget?.ideaId === idea.id) {
+              setIdeaDropTarget(null);
+            }
+            return;
+          }
+          const rect = e.currentTarget.getBoundingClientRect();
+          const side: 'before' | 'after' =
+            e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+          if (ideaDropTarget?.ideaId !== idea.id || ideaDropTarget.side !== side) {
+            setIdeaDropTarget({ ideaId: idea.id, side });
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            if (ideaDropTarget?.ideaId === idea.id) {
+              setIdeaDropTarget(null);
+            }
+          }
+        }}
+        onDrop={(e) => {
+          const sourceId = draggingIdeaId || e.dataTransfer.getData('text/idea-id');
+          if (!sourceId) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (sourceId !== idea.id) {
+            const rect = e.currentTarget.getBoundingClientRect();
+            const side: 'before' | 'after' =
+              ideaDropTarget?.ideaId === idea.id
+                ? ideaDropTarget.side
+                : e.clientY < rect.top + rect.height / 2
+                  ? 'before'
+                  : 'after';
+            onReorderIdea(sourceId, idea.id, side);
+          }
+          setDraggingIdeaId(null);
+          setIdeaDropTarget(null);
+          setDropTargetIdeaFolder(null);
+        }}
+        className={`relative group flex items-center justify-between rounded transition-colors ${
+          isDragging ? 'opacity-45' : ''
+        } ${
+          active
+            ? isAdult
+              ? 'bg-rose-100/80 text-rose-900 font-medium'
+              : 'bg-amber-100/80 text-slate-900 font-medium'
+            : 'text-slate-700 hover:bg-slate-200/50'
+        }`}
+      >
+        {isIdeaDropHere && ideaDropSide && (
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none absolute left-1 right-1 z-10 h-0.5 rounded-full ${
+              isAdult ? 'bg-rose-600' : 'bg-amber-600'
+            } ${ideaDropSide === 'before' ? '-top-0.5' : '-bottom-0.5'}`}
+          />
+        )}
+
+        {canDragIdea && (
+          <span
+            draggable
+            onDragStart={(e) => {
+              e.stopPropagation();
+              const row = e.currentTarget.closest('[data-idea-row]') as HTMLElement | null;
+              if (row && e.dataTransfer.setDragImage) {
+                e.dataTransfer.setDragImage(row, 16, 14);
+              }
+              setDraggingIdeaId(idea.id);
+              e.dataTransfer.effectAllowed = 'move';
+              e.dataTransfer.setData('text/idea-id', idea.id);
+            }}
+            onDragEnd={() => {
+              setDraggingIdeaId(null);
+              setIdeaDropTarget(null);
+              setDropTargetIdeaFolder(null);
+            }}
+            title="ドラッグして並び替え・フォルダ移動"
+            className="ml-1 flex shrink-0 cursor-grab items-center justify-center rounded p-0.5 text-slate-300 hover:text-slate-600 active:cursor-grabbing"
+          >
+            <GripVertical className="h-3.5 w-3.5" />
+          </span>
+        )}
+
+        <button
+          type="button"
+          onClick={() => onSelect({ type: 'idea', id: idea.id })}
+          className={`flex min-w-0 flex-1 items-center justify-between gap-1.5 py-1.5 pr-1.5 text-left ${
+            canDragIdea ? 'pl-1' : 'pl-2'
+          }`}
+        >
+          <span className="flex min-w-0 items-center gap-1.5 truncate">
+            <span
+              title={statusMeta.label}
+              className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusMeta.dotClass}`}
+            />
+            {idea.kind === 'illustration' && (
+              <span title="イラスト案" className="inline-flex shrink-0">
+                <Palette className="h-3 w-3 text-violet-500" />
+              </span>
+            )}
+            <span className="truncate">{idea.title || '無題のアイディア'}</span>
+          </span>
+          <span className="font-code text-[10px] text-slate-400 shrink-0 truncate max-w-[68px] group-hover:hidden">
+            {getIdeaFilename(idea)}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onDeleteIdea(idea.id);
+          }}
+          title="このアイディアメモを削除"
+          aria-label={`「${idea.title}」を削除`}
+          className="mr-1 hidden shrink-0 rounded p-1 text-slate-400 hover:bg-rose-100 hover:text-rose-600 group-hover:flex"
+        >
+          <Trash2 className="h-3 w-3" />
+        </button>
+      </div>
+    );
+  };
+
+  const rootIllustrations = illustrations.filter((item) => !item.folder);
+  const canDragIllustration = illustrations.length > 1 || illustrationFolders.length > 0;
+  const doneIllustrationCount = useMemo(
+    () => illustrations.filter((item) => item.status === 'done').length,
+    [illustrations]
+  );
+
+  const renderIllustrationRow = (item: IllustrationAssetData) => {
+    const active = selectedItem.type === 'illustration' && selectedItem.id === item.id;
+    const dimmed = isDimmedInMode(item.visibility);
+    const isDragging = draggingIllustId === item.id;
+    const isIllustDropHere = illustDropTarget?.illustId === item.id && !isDragging;
+    const illustDropSide = isIllustDropHere ? illustDropTarget.side : null;
+    const statusMeta = ILLUSTRATION_ASSET_STATUS_META[item.status] ?? ILLUSTRATION_ASSET_STATUS_META.todo;
+    const imageCount = (item.images ?? []).length;
+
+    return (
+      <div
+        key={item.id}
+        data-illust-row={item.id}
+        onDragOver={(e) => {
+          const isIllustDrag =
+            Boolean(draggingIllustId) || e.dataTransfer.types.includes('text/illust-id');
+          if (!isIllustDrag) return;
+          e.preventDefault();
+          e.stopPropagation();
+          e.dataTransfer.dropEffect = 'move';
+          if (dropTargetIllustFolder !== null) setDropTargetIllustFolder(null);
+          if (draggingIllustId === item.id) {
+            if (illustDropTarget?.illustId === item.id) setIllustDropTarget(null);
+            return;
+          }
+          const rect = e.currentTarget.getBoundingClientRect();
+          const side: 'before' | 'after' =
+            e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+          if (illustDropTarget?.illustId !== item.id || illustDropTarget.side !== side) {
+            setIllustDropTarget({ illustId: item.id, side });
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            if (illustDropTarget?.illustId === item.id) {
+              setIllustDropTarget(null);
+            }
+          }
+        }}
+        onDrop={(e) => {
+          const sourceId = draggingIllustId || e.dataTransfer.getData('text/illust-id');
+          if (!sourceId) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (sourceId !== item.id) {
+            const rect = e.currentTarget.getBoundingClientRect();
+            const side: 'before' | 'after' =
+              illustDropTarget?.illustId === item.id
+                ? illustDropTarget.side
+                : e.clientY < rect.top + rect.height / 2
+                  ? 'before'
+                  : 'after';
+            onReorderIllustration(sourceId, item.id, side);
+          }
+          setDraggingIllustId(null);
+          setIllustDropTarget(null);
+          setDropTargetIllustFolder(null);
+        }}
+        className={`relative group flex items-center justify-between rounded transition-opacity duration-150 ${
+          isDragging ? 'opacity-45' : dimmed ? 'opacity-45' : 'opacity-100'
+        } ${
+          active
+            ? isAdult
+              ? 'bg-rose-100/80 text-rose-900 font-medium'
+              : 'bg-slate-200/80 text-slate-900 font-medium'
+            : 'text-slate-700 hover:bg-slate-200/50'
+        }`}
+      >
+        {isIllustDropHere && illustDropSide && (
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none absolute left-1 right-1 z-10 h-0.5 rounded-full ${
+              isAdult ? 'bg-rose-600' : 'bg-slate-800'
+            } ${illustDropSide === 'before' ? '-top-0.5' : '-bottom-0.5'}`}
+          />
+        )}
+
+        {canDragIllustration && (
+          <span
+            draggable
+            onDragStart={(e) => {
+              e.stopPropagation();
+              const row = e.currentTarget.closest('[data-illust-row]') as HTMLElement | null;
+              if (row && e.dataTransfer.setDragImage) {
+                e.dataTransfer.setDragImage(row, 16, 14);
+              }
+              setDraggingIllustId(item.id);
+              e.dataTransfer.effectAllowed = 'move';
+              e.dataTransfer.setData('text/illust-id', item.id);
+            }}
+            onDragEnd={() => {
+              setDraggingIllustId(null);
+              setIllustDropTarget(null);
+              setDropTargetIllustFolder(null);
+            }}
+            title="ドラッグして並び替え・フォルダ移動"
+            className="ml-1 flex shrink-0 cursor-grab items-center justify-center rounded p-0.5 text-slate-300 hover:text-slate-600 active:cursor-grabbing"
+          >
+            <GripVertical className="h-3.5 w-3.5" />
+          </span>
+        )}
+
+        <button
+          type="button"
+          onClick={() => onSelect({ type: 'illustration', id: item.id })}
+          className={`flex min-w-0 flex-1 items-center gap-1.5 py-1.5 pr-1.5 text-left ${
+            canDragIllustration ? 'pl-1' : 'pl-2'
+          }`}
+        >
+          <span
+            title={statusMeta.label}
+            className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusMeta.dotClass}`}
+          />
+          <div className="min-w-0 flex-1">
+            <div className="truncate leading-snug">{item.title || '無題のイラスト'}</div>
+            <div className="flex items-center gap-1 text-[10px] text-slate-400">
+              <span className="truncate">{statusMeta.label}</span>
+              {imageCount > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-code tabular-nums shrink-0">{imageCount}枚</span>
+                </>
+              )}
+              {item.visibility !== 'common' && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    className={`shrink-0 ${
+                      item.visibility === 'adult_only' ? 'text-rose-600' : 'text-slate-500'
+                    }`}
+                  >
+                    {getVisibilityTag(item.visibility)}
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+          <span className="font-code text-[10px] text-slate-400 shrink-0 truncate max-w-[56px] group-hover:hidden">
+            {getIllustrationFilename(item).replace(/\.json$/i, '')}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onDeleteIllustration(item.id);
+          }}
+          title="このイラスト項目を削除"
+          aria-label={`「${item.title}」を削除`}
+          className="mr-1 hidden shrink-0 rounded p-1 text-slate-400 hover:bg-rose-100 hover:text-rose-600 group-hover:flex"
+        >
+          <Trash2 className="h-3 w-3" />
+        </button>
+      </div>
+    );
+  };
+
   return (
     <aside
       className={`flex h-full shrink-0 flex-col border-r border-slate-200 select-none ${
@@ -895,7 +1389,13 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
         <span className="text-xs font-semibold text-slate-700">プロジェクト構成</span>
         <div className="flex items-center gap-1.5">
           <span className="font-code text-[11px] text-slate-400 tabular-nums">
-            {characters.length + worldSettings.length + plots.length + scenes.length} files
+            {ideas.length +
+              characters.length +
+              worldSettings.length +
+              plots.length +
+              scenes.length +
+              illustrations.length}{' '}
+            files
           </span>
           {onClose && (
             <button
@@ -938,6 +1438,36 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
           if (files.length > 0) {
             const { folder } = pendingImportTargetRef.current;
             onImportFiles('scene', files, folder);
+          }
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={ideaFileInputRef}
+        type="file"
+        accept=".md,.txt,.json,text/markdown,text/plain,application/json"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const files = e.target.files ? Array.from(e.target.files) : [];
+          if (files.length > 0) {
+            const { folder } = pendingImportTargetRef.current;
+            onImportFiles('idea', files, folder);
+          }
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={illustFileInputRef}
+        type="file"
+        accept=".json,application/json,image/png,image/jpeg,image/webp,image/gif"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const files = e.target.files ? Array.from(e.target.files) : [];
+          if (files.length > 0) {
+            const { folder } = pendingImportTargetRef.current;
+            onImportFiles('illustration', files, folder);
           }
           e.target.value = '';
         }}
@@ -993,6 +1523,500 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
       )}
 
       <div className="flex-1 overflow-y-auto px-2 py-2.5 space-y-3 text-xs">
+        {/* ideas/ (Placement Option A: Top of project tree) */}
+        <div
+          onDragOver={(e) => {
+            handleExternalDragOver(e, 'idea', undefined);
+          }}
+          onDragLeave={(e) => handleExternalDragLeave(e, 'idea', undefined)}
+          onDrop={(e) => {
+            handleExternalDrop(e, 'idea', undefined);
+          }}
+          className={`rounded-md transition-colors ${
+            isExternalDropActive('idea', undefined)
+              ? isAdult
+                ? 'bg-rose-50/80 ring-1 ring-dashed ring-rose-400'
+                : 'bg-amber-50/80 ring-1 ring-dashed ring-amber-400'
+              : ''
+          }`}
+        >
+          <div
+            onDragOver={(e) => {
+              const isIdeaDrag =
+                Boolean(draggingIdeaId) || e.dataTransfer.types.includes('text/idea-id');
+              if (!isIdeaDrag) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'move';
+              if (ideaDropTarget !== null) setIdeaDropTarget(null);
+              if (dropTargetIdeaFolder !== '__root__') setDropTargetIdeaFolder('__root__');
+            }}
+            onDragLeave={() => {
+              if (dropTargetIdeaFolder === '__root__') setDropTargetIdeaFolder(null);
+            }}
+            onDrop={(e) => {
+              const ideaId = draggingIdeaId || e.dataTransfer.getData('text/idea-id');
+              if (!ideaId) return;
+              e.preventDefault();
+              onMoveIdeaToFolder(ideaId, undefined);
+              setDraggingIdeaId(null);
+              setIdeaDropTarget(null);
+              setDropTargetIdeaFolder(null);
+            }}
+            className={`flex items-center justify-between rounded px-1.5 py-1 text-slate-600 transition-colors ${
+              dropTargetIdeaFolder === '__root__'
+                ? isAdult
+                  ? 'bg-rose-100/70 ring-1 ring-rose-400'
+                  : 'bg-amber-100/80 ring-1 ring-amber-400'
+                : ''
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => toggleFolder('ideas')}
+              className="flex items-center gap-1.5 font-medium hover:text-slate-900"
+            >
+              {openFolders.ideas ? (
+                <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+              )}
+              <Lightbulb className="h-3.5 w-3.5 text-amber-500" />
+              <span className="font-code text-[11px]">ideas/</span>
+              <span className="text-[10px] font-normal text-slate-400">アイディア</span>
+            </button>
+            <div className="flex items-center gap-0.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenFolders((prev) => ({ ...prev, ideas: true }));
+                  setIsAddingIdeaFolder((v) => !v);
+                  setIdeaFolderError(null);
+                  setNewIdeaFolderName('');
+                }}
+                title="アイディアフォルダを追加（例: キャラ案・展開メモ）"
+                className="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
+              >
+                <FolderPlus className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenFolders((prev) => ({ ...prev, ideas: true }));
+                  openImportPicker('idea', undefined);
+                }}
+                title="既存ファイル(.md / .txt / .images.json)からアイディアを読み込み"
+                aria-label="既存ファイルからアイディアを読み込み"
+                className="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
+              >
+                <FileUp className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenFolders((prev) => ({ ...prev, ideas: true }));
+                  onAddIdea(undefined, 'illustration');
+                }}
+                title="新しいイラスト案を追加"
+                aria-label="新しいイラスト案を追加"
+                className="rounded p-1 text-violet-500 hover:bg-violet-100/70 hover:text-violet-700"
+              >
+                <Palette className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenFolders((prev) => ({ ...prev, ideas: true }));
+                  onAddIdea(undefined, 'note');
+                }}
+                title="新しいアイディアメモを追加"
+                aria-label="新しいアイディアメモを追加"
+                className="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {isExternalDropActive('idea', undefined) && (
+            <div className="mx-1.5 my-1 rounded border border-dashed border-amber-300 bg-white/90 px-2 py-1 text-center text-[10px] font-medium text-amber-800">
+              ここに .md / .txt をドロップして読み込み
+            </div>
+          )}
+
+          {openFolders.ideas && (
+            <div className="mt-0.5 space-y-1 pl-3">
+              {isAddingIdeaFolder && (
+                <div className="mb-1.5 rounded border border-slate-200 bg-white p-1.5 space-y-1">
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="text"
+                      autoFocus
+                      value={newIdeaFolderName}
+                      onChange={(e) => {
+                        setNewIdeaFolderName(e.target.value);
+                        setIdeaFolderError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                          handleCreateIdeaFolderSubmit();
+                        }
+                        if (e.key === 'Escape') {
+                          setIsAddingIdeaFolder(false);
+                          setIdeaFolderError(null);
+                        }
+                      }}
+                      placeholder="フォルダ名（例: 展開案・セリフ断片）"
+                      className="min-w-0 flex-1 rounded border border-slate-200 px-1.5 py-1 text-[11px] text-slate-900 focus:border-slate-400 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleCreateIdeaFolderSubmit}
+                      title="作成"
+                      className="rounded bg-slate-800 p-1 text-white hover:bg-slate-900 shrink-0"
+                    >
+                      <Check className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsAddingIdeaFolder(false);
+                        setIdeaFolderError(null);
+                      }}
+                      title="キャンセル"
+                      className="rounded border border-slate-200 p-1 text-slate-400 hover:bg-slate-100 shrink-0"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                  {ideaFolderError && (
+                    <p className="text-[10px] font-medium text-rose-600">{ideaFolderError}</p>
+                  )}
+                </div>
+              )}
+
+              {/* Idea Subfolders */}
+              {ideaFolders.map((folder) => {
+                const itemsInFolder = ideas.filter((item) => item.folder === folder);
+                const isSubOpen = !closedIdeaSubfolders[folder];
+                const isRenaming = renamingIdeaFolder === folder;
+                const isDropHere = dropTargetIdeaFolder === folder;
+                const isFolderDragging = draggingIdeaFolder === folder;
+                const isFolderDropHere =
+                  ideaFolderDropTarget?.folder === folder && !isFolderDragging;
+                const folderDropSide = isFolderDropHere ? ideaFolderDropTarget.side : null;
+
+                return (
+                  <div
+                    key={folder}
+                    onDragOver={(e) => {
+                      const isFolderDrag =
+                        Boolean(draggingIdeaFolder) ||
+                        e.dataTransfer.types.includes('text/idea-folder');
+                      if (isFolderDrag) {
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (draggingIdeaFolder === folder) {
+                          if (ideaFolderDropTarget?.folder === folder) {
+                            setIdeaFolderDropTarget(null);
+                          }
+                          return;
+                        }
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const side: 'before' | 'after' =
+                          e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                        if (
+                          ideaFolderDropTarget?.folder !== folder ||
+                          ideaFolderDropTarget.side !== side
+                        ) {
+                          setIdeaFolderDropTarget({ folder, side });
+                        }
+                        return;
+                      }
+
+                      if (handleExternalDragOver(e, 'idea', folder)) {
+                        return;
+                      }
+
+                      const isIdeaDrag =
+                        Boolean(draggingIdeaId) || e.dataTransfer.types.includes('text/idea-id');
+                      if (!isIdeaDrag) return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = 'move';
+                      if (ideaDropTarget !== null) setIdeaDropTarget(null);
+                      if (dropTargetIdeaFolder !== folder) setDropTargetIdeaFolder(folder);
+                    }}
+                    onDragLeave={(e) => {
+                      handleExternalDragLeave(e, 'idea', folder);
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        if (dropTargetIdeaFolder === folder) setDropTargetIdeaFolder(null);
+                        if (ideaFolderDropTarget?.folder === folder) {
+                          setIdeaFolderDropTarget(null);
+                        }
+                      }
+                    }}
+                    onDrop={(e) => {
+                      const sourceFolder =
+                        draggingIdeaFolder || e.dataTransfer.getData('text/idea-folder');
+                      if (sourceFolder) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (sourceFolder !== folder) {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const side: 'before' | 'after' =
+                            ideaFolderDropTarget?.folder === folder
+                              ? ideaFolderDropTarget.side
+                              : e.clientY < rect.top + rect.height / 2
+                                ? 'before'
+                                : 'after';
+                          onReorderIdeaFolder(sourceFolder, folder, side);
+                        }
+                        setDraggingIdeaFolder(null);
+                        setIdeaFolderDropTarget(null);
+                        return;
+                      }
+
+                      if (handleExternalDrop(e, 'idea', folder)) {
+                        return;
+                      }
+
+                      const ideaId = draggingIdeaId || e.dataTransfer.getData('text/idea-id');
+                      if (!ideaId) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onMoveIdeaToFolder(ideaId, folder);
+                      setDraggingIdeaId(null);
+                      setIdeaDropTarget(null);
+                      setDropTargetIdeaFolder(null);
+                    }}
+                    className={`relative rounded-md transition-colors ${
+                      isFolderDragging ? 'opacity-45' : ''
+                    } ${
+                      isExternalDropActive('idea', folder)
+                        ? isAdult
+                          ? 'bg-rose-50/90 ring-1 ring-dashed ring-rose-400'
+                          : 'bg-amber-50/90 ring-1 ring-dashed ring-amber-400'
+                        : isDropHere
+                          ? isAdult
+                            ? 'bg-rose-100/70 ring-1 ring-rose-400'
+                            : 'bg-amber-100/70 ring-1 ring-amber-400'
+                          : ''
+                    }`}
+                  >
+                    {isFolderDropHere && folderDropSide && (
+                      <div
+                        aria-hidden="true"
+                        className={`pointer-events-none absolute left-1 right-1 z-10 h-0.5 rounded-full ${
+                          isAdult ? 'bg-rose-600' : 'bg-amber-600'
+                        } ${folderDropSide === 'before' ? '-top-0.5' : '-bottom-0.5'}`}
+                      />
+                    )}
+
+                    {isRenaming ? (
+                      <div className="rounded border border-slate-200 bg-white p-1 space-y-1">
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="text"
+                            autoFocus
+                            value={ideaRenameDraft}
+                            onChange={(e) => {
+                              setIdeaRenameDraft(e.target.value);
+                              setIdeaRenameError(null);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                handleRenameIdeaFolderSubmit(folder);
+                              }
+                              if (e.key === 'Escape') {
+                                setRenamingIdeaFolder(null);
+                                setIdeaRenameError(null);
+                              }
+                            }}
+                            className="min-w-0 flex-1 rounded border border-slate-200 px-1.5 py-0.5 text-[11px] text-slate-900 focus:border-slate-400 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleRenameIdeaFolderSubmit(folder)}
+                            className="rounded bg-slate-800 p-0.5 text-white hover:bg-slate-900"
+                          >
+                            <Check className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingIdeaFolder(null);
+                              setIdeaRenameError(null);
+                            }}
+                            className="rounded border border-slate-200 p-0.5 text-slate-400 hover:bg-slate-100"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                        {ideaRenameError && (
+                          <p className="text-[10px] font-medium text-rose-600">
+                            {ideaRenameError}
+                          </p>
+                        )}
+                      </div>
+                    ) : (
+                      <div
+                        data-idea-folder-row
+                        className="group flex items-center justify-between rounded px-1 py-1 text-slate-600 hover:bg-slate-200/50"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-1">
+                          {ideaFolders.length > 1 && (
+                            <span
+                              draggable
+                              onDragStart={(e) => {
+                                e.stopPropagation();
+                                const row = e.currentTarget.closest(
+                                  '[data-idea-folder-row]'
+                                ) as HTMLElement | null;
+                                if (row && e.dataTransfer.setDragImage) {
+                                  e.dataTransfer.setDragImage(row, 16, 12);
+                                }
+                                setDraggingIdeaFolder(folder);
+                                e.dataTransfer.effectAllowed = 'move';
+                                e.dataTransfer.setData('text/idea-folder', folder);
+                              }}
+                              onDragEnd={() => {
+                                setDraggingIdeaFolder(null);
+                                setIdeaFolderDropTarget(null);
+                              }}
+                              title="ドラッグしてフォルダの順番を並び替え"
+                              className="flex shrink-0 cursor-grab items-center justify-center rounded p-0.5 text-slate-300 hover:text-slate-600 active:cursor-grabbing"
+                            >
+                              <GripVertical className="h-3 w-3" />
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => toggleIdeaSubfolder(folder)}
+                            className="flex min-w-0 flex-1 items-center gap-1 text-left font-medium hover:text-slate-900"
+                          >
+                            {isSubOpen ? (
+                              <ChevronDown className="h-3 w-3 shrink-0 text-slate-400" />
+                            ) : (
+                              <ChevronRight className="h-3 w-3 shrink-0 text-slate-400" />
+                            )}
+                            <Folder className="h-3 w-3 shrink-0 text-amber-500/80" />
+                            <span className="truncate text-[11px]">{folder}</span>
+                            <span className="font-code text-[10px] text-slate-400 tabular-nums shrink-0">
+                              ({itemsInFolder.length})
+                            </span>
+                          </button>
+                        </div>
+                        <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setClosedIdeaSubfolders((prev) => ({ ...prev, [folder]: false }));
+                              openImportPicker('idea', folder);
+                            }}
+                            title={`「${folder}」に既存ファイル(.md / .txt / .images.json)を読み込み`}
+                            className="rounded p-0.5 text-slate-400 hover:bg-slate-300/60 hover:text-slate-800"
+                          >
+                            <FileUp className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setClosedIdeaSubfolders((prev) => ({ ...prev, [folder]: false }));
+                              onAddIdea(folder, 'illustration');
+                            }}
+                            title={`「${folder}」にイラスト案を追加`}
+                            className="rounded p-0.5 text-violet-500 hover:bg-violet-100 hover:text-violet-700"
+                          >
+                            <Palette className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setClosedIdeaSubfolders((prev) => ({ ...prev, [folder]: false }));
+                              onAddIdea(folder, 'note');
+                            }}
+                            title={`「${folder}」にアイディアを追加`}
+                            className="rounded p-0.5 text-slate-400 hover:bg-slate-300/60 hover:text-slate-800"
+                          >
+                            <Plus className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingIdeaFolder(folder);
+                              setIdeaRenameDraft(folder);
+                              setIdeaRenameError(null);
+                            }}
+                            title="フォルダ名を変更"
+                            className="rounded p-0.5 text-slate-400 hover:bg-slate-300/60 hover:text-slate-800"
+                          >
+                            <Pencil className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteIdeaFolder(folder)}
+                            title="フォルダを削除（中のアイディアは直下へ移動）"
+                            className="rounded p-0.5 text-slate-400 hover:bg-slate-300/60 hover:text-rose-600"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {isSubOpen && (
+                      <div className="mt-0.5 space-y-0.5 pl-4">
+                        {itemsInFolder.length > 0 ? (
+                          itemsInFolder.map(renderIdeaRow)
+                        ) : (
+                          <div className="px-2 py-1 text-[10px] text-slate-400">
+                            空のフォルダ（ドラッグして移動）
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {/* Root / Uncategorized Ideas */}
+              <div
+                onDragOver={(e) => {
+                  const isIdeaDrag =
+                    Boolean(draggingIdeaId) || e.dataTransfer.types.includes('text/idea-id');
+                  if (!isIdeaDrag) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dropTargetIdeaFolder !== '__root__') {
+                    setDropTargetIdeaFolder('__root__');
+                  }
+                }}
+                onDrop={(e) => {
+                  const ideaId = draggingIdeaId || e.dataTransfer.getData('text/idea-id');
+                  if (!ideaId) return;
+                  e.preventDefault();
+                  onMoveIdeaToFolder(ideaId, undefined);
+                  setDraggingIdeaId(null);
+                  setIdeaDropTarget(null);
+                  setDropTargetIdeaFolder(null);
+                }}
+                className="space-y-0.5 pl-1"
+              >
+                {rootIdeas.length > 0 ? (
+                  rootIdeas.map(renderIdeaRow)
+                ) : ideaFolders.length === 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => onAddIdea(undefined)}
+                    className="w-full rounded border border-dashed border-slate-200 px-2 py-1.5 text-left text-[10px] text-slate-400 hover:border-amber-300 hover:bg-amber-50/40 hover:text-amber-800"
+                  >
+                    + 最初のアイディアメモを作成
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          )}
+        </div>
+
         {/* characters/ */}
         <div
           onDragOver={(e) => {
@@ -2591,14 +3615,465 @@ export const LeftTreePane: React.FC<LeftTreePaneProps> = ({
             </div>
           )}
         </div>
+
+        {/* illustrations/ (配置案A: placed directly below scenes/) */}
+        <div
+          onDragOver={(e) => {
+            if (handleExternalDragOver(e, 'illustration')) return;
+            const isIllustDrag =
+              Boolean(draggingIllustId) || e.dataTransfer.types.includes('text/illust-id');
+            if (!isIllustDrag) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'move';
+            if (dropTargetIllustFolder !== '__root__') {
+              setDropTargetIllustFolder('__root__');
+            }
+          }}
+          onDragLeave={(e) => {
+            handleExternalDragLeave(e, 'illustration');
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              if (dropTargetIllustFolder === '__root__') setDropTargetIllustFolder(null);
+            }
+          }}
+          onDrop={(e) => {
+            if (handleExternalDrop(e, 'illustration')) return;
+            const illustId = draggingIllustId || e.dataTransfer.getData('text/illust-id');
+            if (!illustId) return;
+            e.preventDefault();
+            onMoveIllustrationToFolder(illustId, undefined);
+            setDraggingIllustId(null);
+            setIllustDropTarget(null);
+            setDropTargetIllustFolder(null);
+          }}
+          className={`mt-2 rounded transition-colors ${
+            isExternalDropActive('illustration')
+              ? isAdult
+                ? 'bg-rose-50 ring-1 ring-rose-400'
+                : 'bg-sky-50 ring-1 ring-sky-400'
+              : dropTargetIllustFolder === '__root__'
+                ? 'bg-slate-200/50 ring-1 ring-slate-300'
+                : ''
+          }`}
+        >
+          <div className="flex items-center justify-between px-1 py-1 text-slate-600">
+            <button
+              type="button"
+              onClick={() => toggleFolder('illustrations')}
+              className="flex items-center gap-1.5 font-medium hover:text-slate-900 min-w-0"
+            >
+              {openFolders.illustrations ? (
+                <ChevronDown className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+              )}
+              <ImageIcon className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+              <span className="font-code text-xs">illustrations/</span>
+              <span className="text-[11px] text-slate-400 truncate">イラスト管理</span>
+            </button>
+            <div className="flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsAddingIllustFolder((v) => !v);
+                  setIllustFolderError(null);
+                  setOpenFolders((prev) => ({ ...prev, illustrations: true }));
+                }}
+                title="イラスト管理フォルダを追加"
+                className="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
+              >
+                <FolderPlus className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => openImportPicker('illustration')}
+                title="画像(.png/.jpg/.webp)または .json からイラストを読み込む"
+                className="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
+              >
+                <FileUp className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onAddIllustration()}
+                title="イラスト項目を追加"
+                className="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {openFolders.illustrations && (
+            <div className="mt-0.5 space-y-0.5 pl-2">
+              {/* Top-level Gallery & Progress Board shortcut (管理案③) */}
+              <button
+                type="button"
+                onClick={() => onSelect({ type: 'illustration-board' })}
+                className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left transition-colors ${
+                  selectedItem.type === 'illustration-board'
+                    ? isAdult
+                      ? 'bg-rose-100/80 text-rose-900 font-medium'
+                      : 'bg-slate-200/80 text-slate-900 font-medium'
+                    : 'text-slate-700 hover:bg-slate-200/50'
+                }`}
+              >
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <LayoutGrid className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                  <span className="truncate text-[11px]">一覧・進行ボード</span>
+                </span>
+                <span className="font-code text-[10px] text-slate-500 tabular-nums shrink-0">
+                  {doneIllustrationCount}/{illustrations.length}
+                </span>
+              </button>
+
+              {/* Inline Add Illustration Folder Form */}
+              {isAddingIllustFolder && (
+                <div className="mb-1 rounded-md border border-slate-200 bg-white p-1.5 shadow-2xs">
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="text"
+                      value={newIllustFolderName}
+                      onChange={(e) => {
+                        setNewIllustFolderName(e.target.value);
+                        setIllustFolderError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') handleCreateIllustFolderSubmit();
+                        if (e.key === 'Escape') {
+                          setIsAddingIllustFolder(false);
+                          setNewIllustFolderName('');
+                          setIllustFolderError(null);
+                        }
+                      }}
+                      placeholder="例: 表紙 / 立ち絵 / イベントCG"
+                      autoFocus
+                      className="min-w-0 flex-1 rounded border border-slate-200 px-1.5 py-0.5 text-[11px] text-slate-800 focus:border-slate-400 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleCreateIllustFolderSubmit}
+                      className="rounded bg-slate-800 p-1 text-white hover:bg-slate-900"
+                      title="作成"
+                    >
+                      <Check className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsAddingIllustFolder(false);
+                        setNewIllustFolderName('');
+                        setIllustFolderError(null);
+                      }}
+                      className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                      title="キャンセル"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                  {illustFolderError && (
+                    <p className="mt-1 text-[10px] text-rose-600">{illustFolderError}</p>
+                  )}
+                </div>
+              )}
+
+              {/* Illustration Subfolders */}
+              {illustrationFolders.map((folder) => {
+                const itemsInFolder = illustrations.filter((item) => item.folder === folder);
+                const isSubOpen = !closedIllustSubfolders[folder];
+                const isDropTarget = dropTargetIllustFolder === folder;
+                const isExternalFolderDrop = isExternalDropActive('illustration', folder);
+                const isFolderDragging = draggingIllustFolder === folder;
+                const isFolderDropHere =
+                  illustFolderDropTarget?.folder === folder && !isFolderDragging;
+                const folderDropSide = isFolderDropHere ? illustFolderDropTarget.side : null;
+
+                return (
+                  <div
+                    key={folder}
+                    data-illust-folder-block={folder}
+                    onDragOver={(e) => {
+                      if (handleExternalDragOver(e, 'illustration', folder)) return;
+                      const isFolderDrag =
+                        Boolean(draggingIllustFolder) ||
+                        e.dataTransfer.types.includes('text/illust-folder');
+                      if (isFolderDrag) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (draggingIllustFolder === folder) {
+                          if (illustFolderDropTarget?.folder === folder) {
+                            setIllustFolderDropTarget(null);
+                          }
+                          return;
+                        }
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const side: 'before' | 'after' =
+                          e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                        if (
+                          illustFolderDropTarget?.folder !== folder ||
+                          illustFolderDropTarget.side !== side
+                        ) {
+                          setIllustFolderDropTarget({ folder, side });
+                        }
+                        return;
+                      }
+                      const isIllustDrag =
+                        Boolean(draggingIllustId) ||
+                        e.dataTransfer.types.includes('text/illust-id');
+                      if (!isIllustDrag) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = 'move';
+                      if (dropTargetIllustFolder !== folder) {
+                        setDropTargetIllustFolder(folder);
+                      }
+                    }}
+                    onDragLeave={(e) => {
+                      handleExternalDragLeave(e, 'illustration', folder);
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        if (dropTargetIllustFolder === folder) setDropTargetIllustFolder(null);
+                        if (illustFolderDropTarget?.folder === folder) {
+                          setIllustFolderDropTarget(null);
+                        }
+                      }
+                    }}
+                    onDrop={(e) => {
+                      if (handleExternalDrop(e, 'illustration', folder)) return;
+                      const sourceFolder =
+                        draggingIllustFolder || e.dataTransfer.getData('text/illust-folder');
+                      if (sourceFolder) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (sourceFolder !== folder) {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const side: 'before' | 'after' =
+                            illustFolderDropTarget?.folder === folder
+                              ? illustFolderDropTarget.side
+                              : e.clientY < rect.top + rect.height / 2
+                                ? 'before'
+                                : 'after';
+                          onReorderIllustrationFolder(sourceFolder, folder, side);
+                        }
+                        setDraggingIllustFolder(null);
+                        setIllustFolderDropTarget(null);
+                        return;
+                      }
+                      const illustId = draggingIllustId || e.dataTransfer.getData('text/illust-id');
+                      if (!illustId) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onMoveIllustrationToFolder(illustId, folder);
+                      setDraggingIllustId(null);
+                      setIllustDropTarget(null);
+                      setDropTargetIllustFolder(null);
+                    }}
+                    className={`relative rounded transition-colors ${
+                      isFolderDragging ? 'opacity-45' : ''
+                    } ${
+                      isExternalFolderDrop
+                        ? isAdult
+                          ? 'bg-rose-50 ring-1 ring-rose-400'
+                          : 'bg-sky-50 ring-1 ring-sky-400'
+                        : isDropTarget
+                          ? isAdult
+                            ? 'bg-rose-100/70 ring-1 ring-rose-300'
+                            : 'bg-slate-200/80 ring-1 ring-slate-400'
+                          : ''
+                    }`}
+                  >
+                    {isFolderDropHere && folderDropSide && (
+                      <div
+                        aria-hidden="true"
+                        className={`pointer-events-none absolute left-1 right-1 z-10 h-0.5 rounded-full ${
+                          isAdult ? 'bg-rose-600' : 'bg-slate-800'
+                        } ${folderDropSide === 'before' ? '-top-0.5' : '-bottom-0.5'}`}
+                      />
+                    )}
+
+                    {renamingIllustFolder === folder ? (
+                      <div className="rounded border border-slate-200 bg-white p-1">
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="text"
+                            value={illustRenameDraft}
+                            onChange={(e) => {
+                              setIllustRenameDraft(e.target.value);
+                              setIllustRenameError(null);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') handleRenameIllustFolderSubmit(folder);
+                              if (e.key === 'Escape') {
+                                setRenamingIllustFolder(null);
+                                setIllustRenameDraft('');
+                                setIllustRenameError(null);
+                              }
+                            }}
+                            autoFocus
+                            className="min-w-0 flex-1 rounded border border-slate-200 px-1.5 py-0.5 text-[11px] text-slate-800 focus:border-slate-400 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleRenameIllustFolderSubmit(folder)}
+                            className="rounded bg-slate-800 p-1 text-white hover:bg-slate-900"
+                            title="確定"
+                          >
+                            <Check className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingIllustFolder(null);
+                              setIllustRenameDraft('');
+                              setIllustRenameError(null);
+                            }}
+                            className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                            title="キャンセル"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                        {illustRenameError && (
+                          <p className="mt-1 text-[10px] text-rose-600">{illustRenameError}</p>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="group flex items-center justify-between rounded py-1 pr-1 text-slate-600 hover:bg-slate-200/50">
+                        {illustrationFolders.length > 1 && (
+                          <span
+                            draggable
+                            onDragStart={(e) => {
+                              e.stopPropagation();
+                              const block = e.currentTarget.closest(
+                                '[data-illust-folder-block]'
+                              ) as HTMLElement | null;
+                              if (block && e.dataTransfer.setDragImage) {
+                                e.dataTransfer.setDragImage(block, 16, 12);
+                              }
+                              setDraggingIllustFolder(folder);
+                              e.dataTransfer.effectAllowed = 'move';
+                              e.dataTransfer.setData('text/illust-folder', folder);
+                            }}
+                            onDragEnd={() => {
+                              setDraggingIllustFolder(null);
+                              setIllustFolderDropTarget(null);
+                            }}
+                            title="ドラッグしてフォルダ順を変更"
+                            className="ml-0.5 flex shrink-0 cursor-grab items-center justify-center rounded p-0.5 text-slate-300 hover:text-slate-600 active:cursor-grabbing"
+                          >
+                            <GripVertical className="h-3 w-3" />
+                          </span>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => toggleIllustSubfolder(folder)}
+                          className={`flex min-w-0 flex-1 items-center gap-1.5 text-left font-medium hover:text-slate-900 ${
+                            illustrationFolders.length > 1 ? '' : 'pl-1'
+                          }`}
+                        >
+                          {isSubOpen ? (
+                            <ChevronDown className="h-3 w-3 text-slate-400 shrink-0" />
+                          ) : (
+                            <ChevronRight className="h-3 w-3 text-slate-400 shrink-0" />
+                          )}
+                          <Folder className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                          <span className="truncate text-[11px] text-slate-700">{folder}</span>
+                          <span className="font-code text-[10px] text-slate-400 tabular-nums shrink-0">
+                            {itemsInFolder.length}
+                          </span>
+                        </button>
+
+                        <div className="hidden items-center gap-0.5 group-hover:flex shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => openImportPicker('illustration', folder)}
+                            title={`${folder} へ画像・JSONを読み込む`}
+                            className="rounded p-0.5 text-slate-400 hover:bg-slate-300/60 hover:text-slate-800"
+                          >
+                            <FileUp className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onAddIllustration(folder)}
+                            title={`${folder} にイラスト項目を追加`}
+                            className="rounded p-0.5 text-slate-400 hover:bg-slate-300/60 hover:text-slate-800"
+                          >
+                            <Plus className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingIllustFolder(folder);
+                              setIllustRenameDraft(folder);
+                              setIllustRenameError(null);
+                            }}
+                            title="フォルダ名を変更"
+                            className="rounded p-0.5 text-slate-400 hover:bg-slate-300/60 hover:text-slate-800"
+                          >
+                            <Pencil className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteIllustrationFolder(folder)}
+                            title="フォルダを削除（中の項目は直下へ移動）"
+                            className="rounded p-0.5 text-slate-400 hover:bg-slate-300/60 hover:text-rose-600"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {isSubOpen && (
+                      <div className="mt-0.5 space-y-0.5 pl-4">
+                        {itemsInFolder.length > 0 ? (
+                          itemsInFolder.map(renderIllustrationRow)
+                        ) : (
+                          <div className="px-2 py-1 text-[10px] text-slate-400">
+                            空のフォルダ（画像や項目をドロップ）
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {/* Root / Uncategorized Illustrations */}
+              <div
+                onDragOver={(e) => {
+                  const isIllustDrag =
+                    Boolean(draggingIllustId) || e.dataTransfer.types.includes('text/illust-id');
+                  if (!isIllustDrag) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dropTargetIllustFolder !== '__root__') {
+                    setDropTargetIllustFolder('__root__');
+                  }
+                }}
+                onDrop={(e) => {
+                  const illustId = draggingIllustId || e.dataTransfer.getData('text/illust-id');
+                  if (!illustId) return;
+                  e.preventDefault();
+                  onMoveIllustrationToFolder(illustId, undefined);
+                  setDraggingIllustId(null);
+                  setIllustDropTarget(null);
+                  setDropTargetIllustFolder(null);
+                }}
+                className="space-y-0.5 pl-1"
+              >
+                {rootIllustrations.map(renderIllustrationRow)}
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Mode legend at bottom of left tree */}
       <div className="border-t border-slate-200 px-3 py-2 text-[11px] text-slate-500">
         {isAdult ? (
-          <span>R18モード: 「一般差替」シーンを半透明表示</span>
+          <span>R18モード: 「一般差替」を半透明表示</span>
         ) : (
-          <span>一般用モード: 「R18専用」シーンを半透明表示</span>
+          <span>一般用モード: 「R18専用」を半透明表示</span>
         )}
       </div>
     </aside>

@@ -29,6 +29,8 @@ import {
 import type {
   ActiveMode,
   CharacterData,
+  IdeaNoteData,
+  IllustrationAssetData,
   PlotData,
   ProjectData,
   ReferenceImage,
@@ -43,6 +45,7 @@ import {
   filterReferenceImagesForMode,
   formatSceneImageTag,
 } from '../utils/imageUtils';
+import { getVisibleIllustrationImages } from '../utils/illustrationUtils';
 import {
   compileSceneText,
   findPreviousSpeakerPrefix,
@@ -56,6 +59,7 @@ import {
   MangaScriptEditorPane,
   type MangaScriptEditorHandle,
 } from './MangaScriptEditorPane';
+import type { MangaNameRegisterPagePayload } from './MangaNameStudio';
 import {
   RichScenePreview,
   SceneImageTray,
@@ -74,9 +78,12 @@ interface SceneEditorPaneProps {
   sceneFolders: string[];
   characters: CharacterData[];
   worldSettings?: WorldSettingData[];
+  ideas?: IdeaNoteData[];
+  illustrations?: IllustrationAssetData[];
   activePlot?: PlotData;
   allPlots?: PlotData[];
   activeMode: ActiveMode;
+  pendingNamePageJump?: { sceneId: string; pageIndex: number; nonce: number } | null;
   splitView: boolean;
   onToggleSplitView: () => void;
   verticalWriting: boolean;
@@ -103,6 +110,11 @@ interface SceneEditorPaneProps {
   onOpenScene: (sceneId: string) => void;
   onCursorChange: (cursorIndex: number) => void;
   onOpenMangaExport: (tab?: 'csp' | 'script') => void;
+  onRegisterNameToIllustrations?: (
+    scene: SceneData,
+    payloads: MangaNameRegisterPagePayload[]
+  ) => { createdCount: number; updatedCount: number; firstIllustrationId?: string };
+  onOpenIllustration?: (illustrationId: string) => void;
 }
 
 export const SceneEditorPane = forwardRef<SceneEditorHandle, SceneEditorPaneProps>(
@@ -114,9 +126,12 @@ export const SceneEditorPane = forwardRef<SceneEditorHandle, SceneEditorPaneProp
       sceneFolders,
       characters,
       worldSettings = [],
+      ideas = [],
+      illustrations = [],
       activePlot,
       allPlots,
       activeMode,
+      pendingNamePageJump,
       splitView,
       onToggleSplitView,
       verticalWriting,
@@ -134,6 +149,8 @@ export const SceneEditorPane = forwardRef<SceneEditorHandle, SceneEditorPaneProp
       onOpenScene,
       onCursorChange,
       onOpenMangaExport,
+      onRegisterNameToIllustrations,
+      onOpenIllustration,
     },
     ref
   ) => {
@@ -163,6 +180,9 @@ export const SceneEditorPane = forwardRef<SceneEditorHandle, SceneEditorPaneProp
 
     const availableLibraryImageCount = useMemo(() => {
       let count = 0;
+      for (const it of illustrations) {
+        count += getVisibleIllustrationImages(it, activeMode).length;
+      }
       for (const c of characters) {
         count += filterReferenceImagesForMode(c.images, activeMode).length;
       }
@@ -170,7 +190,7 @@ export const SceneEditorPane = forwardRef<SceneEditorHandle, SceneEditorPaneProp
         count += filterReferenceImagesForMode(w.images, activeMode).length;
       }
       return count;
-    }, [characters, worldSettings, activeMode]);
+    }, [illustrations, characters, worldSettings, activeMode]);
 
     useEffect(() => {
       setImageErrorMsg(null);
@@ -929,6 +949,7 @@ export const SceneEditorPane = forwardRef<SceneEditorHandle, SceneEditorPaneProp
             scene={scene}
             characters={characters}
             worldSettings={worldSettings}
+            illustrations={illustrations}
             activeMode={activeMode}
             activeTab={imageTrayTab}
             onChangeActiveTab={setImageTrayTab}
@@ -991,10 +1012,15 @@ export const SceneEditorPane = forwardRef<SceneEditorHandle, SceneEditorPaneProp
               scene={scene}
               characters={characters}
               worldSettings={worldSettings}
+              ideas={ideas}
+              illustrations={illustrations}
               activeMode={activeMode}
+              pendingNamePageJump={pendingNamePageJump}
               onUpdateScene={onUpdateScene}
               onCursorChange={onCursorChange}
               onOpenMangaExport={onOpenMangaExport}
+              onRegisterNameToIllustrations={onRegisterNameToIllustrations}
+              onOpenIllustration={onOpenIllustration}
             />
           ) : (
           /* Editor + Live Preview Column */
@@ -1221,6 +1247,7 @@ export const SceneEditorPane = forwardRef<SceneEditorHandle, SceneEditorPaneProp
                       scene={scene}
                       characters={characters}
                       worldSettings={worldSettings}
+                      illustrations={illustrations}
                       activeMode={activeMode}
                       verticalWriting={verticalWriting}
                     />

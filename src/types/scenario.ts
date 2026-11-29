@@ -243,6 +243,35 @@ export interface MangaExportOptions {
   pageSeparator: 'double_blank' | 'page_header';
 }
 
+export type MangaNameGuideId =
+  | 'none'
+  | 'grid_4'
+  | 'grid_5'
+  | 'grid_6'
+  | 'wide_hero'
+  | 'four_koma'
+  | 'spread_hero';
+
+export interface MangaNameBubblePlacement {
+  id: string;
+  panelIndex: number;
+  speechIndex: number;
+  x: number; // 0..1 normalized horizontal center
+  y: number; // 0..1 normalized vertical center
+  fontSize?: number; // px relative to 708px canvas width
+}
+
+export interface MangaNamePageAsset {
+  pageIndex: number;
+  dataUrl: string;
+  width?: number;
+  height?: number;
+  guideTemplate?: MangaNameGuideId;
+  bubbles?: MangaNameBubblePlacement[];
+  linkedIllustrationId?: string;
+  updatedAt?: string;
+}
+
 export interface SceneData {
   sceneId: string;
   filename: string;
@@ -252,6 +281,7 @@ export interface SceneData {
   characters: string[];
   body: string;
   images?: ReferenceImage[];
+  mangaNamePages?: MangaNamePageAsset[];
   format?: SceneFormat;
   mangaBinding?: MangaBindingDirection;
   mangaStartPage?: number;
@@ -288,18 +318,114 @@ export interface WorldSettingData {
   relatedCharacterIds?: string[];
 }
 
+export type IdeaStatus = 'spark' | 'drafting' | 'adopted';
+
+export type IdeaKind = 'note' | 'illustration';
+
+export type IllustrationPurpose =
+  | 'cover'
+  | 'illustration'
+  | 'stand'
+  | 'still'
+  | 'key_visual'
+  | 'diff'
+  | 'manga_name'
+  | 'manga_page'
+  | 'other';
+
+export type IllustrationAspectRatio =
+  | '16:9'
+  | '4:3'
+  | '3:4'
+  | '1:1'
+  | '9:16'
+  | 'b5_portrait'
+  | 'free';
+
+export interface IllustrationColorSwatch {
+  hex: string;
+  label?: string;
+}
+
+export interface IllustrationSpec {
+  purpose?: IllustrationPurpose;
+  aspectRatio?: IllustrationAspectRatio;
+  sizeMemo?: string;
+  characterIds?: string[];
+  worldIds?: string[];
+  composition?: string;
+  lighting?: string;
+  mood?: string;
+  colorPalette?: IllustrationColorSwatch[];
+}
+
+export interface IdeaNoteData {
+  id: string;
+  filename?: string; // Markdown filename in ideas/, e.g. "idea_01.md"
+  folder?: string; // Subfolder name under ideas/
+  kind?: IdeaKind;
+  title: string;
+  status?: IdeaStatus;
+  tags?: string[];
+  body: string;
+  illustration?: IllustrationSpec;
+  images?: ReferenceImage[];
+  updatedAt?: string;
+}
+
+export type IllustrationAssetStatus =
+  | 'todo'
+  | 'rough'
+  | 'lineart'
+  | 'coloring'
+  | 'review'
+  | 'done';
+
+export interface IllustrationAssetData {
+  id: string;
+  filename?: string; // JSON filename in illustrations/, e.g. "illust_01.json"
+  folder?: string; // Subfolder name under illustrations/, e.g. "表紙", "立ち絵", "スチル"
+  title: string;
+  purpose: IllustrationPurpose;
+  status: IllustrationAssetStatus;
+  visibility: VisibilityType;
+  aspectRatio?: IllustrationAspectRatio;
+  sizeMemo?: string;
+  sourceFileMemo?: string; // Original working file path/name memo, e.g. "PSD/cover_v3.clip"
+  assignee?: string;
+  dueDate?: string;
+  composition?: string;
+  lighting?: string;
+  mood?: string;
+  colorPalette?: IllustrationColorSwatch[];
+  characterIds?: string[];
+  worldIds?: string[];
+  sceneIds?: string[];
+  sourceIdeaId?: string;
+  tags?: string[];
+  summary?: string;
+  progressMemo?: string;
+  mainImageId?: string;
+  images?: ReferenceImage[];
+  updatedAt?: string;
+}
+
 export interface ProjectData {
   title: string;
   activeMode: ActiveMode;
   defaultSceneFormat?: SceneFormat;
   chapters: ChapterConfig[];
+  ideaFolders?: string[];
   characterFolders?: string[];
   worldFolders?: string[];
   sceneFolders?: string[];
+  illustrationFolders?: string[];
+  ideaOrder?: string[];
   characterOrder?: string[];
   worldOrder?: string[];
   plotOrder?: string[];
   sceneOrder?: string[];
+  illustrationOrder?: string[];
   defaultCustomCommonFields?: CustomCommonFieldTemplate[];
   defaultDualFields?: DualProfileFieldDef[];
   characterFieldMultiline?: Record<string, boolean>;
@@ -308,17 +434,22 @@ export interface ProjectData {
 
 export interface ScenarioWorkspace {
   project: ProjectData;
+  ideas?: IdeaNoteData[];
   characters: CharacterData[];
   worldSettings?: WorldSettingData[];
   plots: PlotData[];
   scenes: SceneData[];
+  illustrations?: IllustrationAssetData[];
 }
 
 export type SelectedItem =
+  | { type: 'idea'; id: string }
   | { type: 'scene'; id: string }
   | { type: 'character'; id: string }
   | { type: 'world'; id: string }
-  | { type: 'plot'; id: string };
+  | { type: 'plot'; id: string }
+  | { type: 'illustration'; id: string }
+  | { type: 'illustration-board' };
 
 export interface ProofreadIssue {
   id: string;

@@ -7,6 +7,8 @@ import {
   type DualProfileFieldDef,
   type HistorySnapshot,
   type HistorySnapshotReason,
+  type IdeaNoteData,
+  type IllustrationAssetData,
   type PlotData,
   type ProjectData,
   type ScenarioWorkspace,
@@ -16,7 +18,22 @@ import {
   type WorldSettingData,
 } from '../types/scenario';
 import { INITIAL_WORKSPACE } from '../data/initialProject';
-import { MAX_SCENE_IMAGES, normalizeReferenceImages } from './imageUtils';
+import {
+  MAX_IDEA_IMAGES,
+  MAX_ILLUSTRATION_IMAGES,
+  MAX_SCENE_IMAGES,
+  normalizeReferenceImages,
+} from './imageUtils';
+import { normalizeMangaNamePages } from './mangaNameUtils';
+import {
+  normalizeIdeaKind,
+  normalizeIdeaStatus,
+  normalizeIdeaTags,
+  normalizeIllustrationSpec,
+  parseIdeaMarkdown,
+  serializeIdeaMarkdown,
+} from './ideaUtils';
+import { normalizeIllustrationAssetData } from './illustrationUtils';
 import { parseSceneMarkdown, serializeSceneMarkdown } from './scenarioEngine';
 
 const DB_NAME = 'kotonoha-scenario-db';
@@ -37,7 +54,7 @@ export interface FSFileHandle {
   name: string;
   getFile(): Promise<File>;
   createWritable(): Promise<{
-    write(data: string): Promise<void>;
+    write(data: string | Blob | ArrayBuffer | ArrayBufferView): Promise<void>;
     close(): Promise<void>;
   }>;
 }
@@ -174,9 +191,53 @@ export function getWorldFilename(item: WorldSettingData): string {
   return sanitizeFilename(item.filename, item.id, '.json');
 }
 
+export function sanitizeIdeaFolderName(folder?: string): string {
+  return sanitizePathSegment(folder);
+}
+
+export function getIdeaFilename(idea: IdeaNoteData): string {
+  return sanitizeFilename(idea.filename, idea.id, '.md');
+}
+
+export function getIdeaImagesSidecarFilename(idea: IdeaNoteData): string {
+  const mdName = getIdeaFilename(idea);
+  return mdName.replace(/\.md$/i, '.images.json');
+}
+
+export function getIdeaRelativePath(idea: IdeaNoteData): string {
+  const folder = sanitizeIdeaFolderName(idea.folder);
+  const fname = getIdeaFilename(idea);
+  return folder ? `${folder}/${fname}` : fname;
+}
+
 export function getWorldRelativePath(item: WorldSettingData): string {
   const folder = sanitizeWorldFolderName(item.folder);
   const fname = getWorldFilename(item);
+  return folder ? `${folder}/${fname}` : fname;
+}
+
+export function sanitizeIllustrationFolderName(folder?: string): string {
+  return sanitizePathSegment(folder);
+}
+
+export function getIllustrationFilename(item: Pick<IllustrationAssetData, 'id' | 'filename'>): string {
+  const raw = sanitizeFilename(item.filename, item.id, '.json');
+  if (raw.toLowerCase().endsWith('.images.json')) {
+    return raw.replace(/\.images\.json$/i, '.json');
+  }
+  return raw;
+}
+
+export function getIllustrationImagesSidecarFilename(
+  item: Pick<IllustrationAssetData, 'id' | 'filename'>
+): string {
+  const jsonName = getIllustrationFilename(item);
+  return jsonName.replace(/\.json$/i, '.images.json');
+}
+
+export function getIllustrationRelativePath(item: IllustrationAssetData): string {
+  const folder = sanitizeIllustrationFolderName(item.folder);
+  const fname = getIllustrationFilename(item);
   return folder ? `${folder}/${fname}` : fname;
 }
 
@@ -333,6 +394,7 @@ export function normalizeWorkspace(raw: ScenarioWorkspace): ScenarioWorkspace {
       folder: cleanFolder || undefined,
       characters: Array.isArray(s.characters) ? s.characters : [],
       images: normalizeReferenceImages(s.images, MAX_SCENE_IMAGES),
+      mangaNamePages: normalizeMangaNamePages(s.mangaNamePages),
       format: s.format === 'manga' ? ('manga' as const) : undefined,
       mangaBinding:
         s.mangaBinding === 'ltr'
@@ -548,26 +610,181 @@ export function normalizeWorkspace(raw: ScenarioWorkspace): ScenarioWorkspace {
   });
   const normalizedWorldOrder = normalizedWorldSettings.map((w) => w.id);
 
+  // Normalize idea folders & idea notes
+  const rawIdeaFolders = Array.isArray(raw.project?.ideaFolders) ? raw.project.ideaFolders : [];
+  const rawIdeas = Array.isArray(raw.ideas) ? raw.ideas : [];
+
+  const ideaFolderSet = new Set<string>();
+  const orderedIdeaFolders: string[] = [];
+  for (const f of rawIdeaFolders) {
+    const clean = sanitizeIdeaFolderName(typeof f === 'string' ? f : '');
+    if (clean && !ideaFolderSet.has(clean)) {
+      ideaFolderSet.add(clean);
+      orderedIdeaFolders.push(clean);
+    }
+  }
+
+  const seenIdeaIds = new Set<string>();
+  const normalizedIdeasRaw: IdeaNoteData[] = [];
+  rawIdeas.forEach((idea, index) => {
+    if (!idea || typeof idea !== 'object') return;
+    const rawId = typeof idea.id === 'string' && idea.id.trim() ? idea.id.trim() : `idea_${String(index + 1).padStart(2, '0')}`;
+    let id = rawId;
+    let suffix = 2;
+    while (seenIdeaIds.has(id)) {
+      id = `${rawId}_${suffix}`;
+      suffix += 1;
+    }
+    seenIdeaIds.add(id);
+
+    const cleanFolder = sanitizeIdeaFolderName(idea.folder);
+    if (cleanFolder && !ideaFolderSet.has(cleanFolder)) {
+      ideaFolderSet.add(cleanFolder);
+      orderedIdeaFolders.push(cleanFolder);
+    }
+
+    const normalizedIllustration = normalizeIllustrationSpec(idea.illustration);
+    const normalizedIdeaImages = normalizeReferenceImages(idea.images, MAX_IDEA_IMAGES);
+
+    normalizedIdeasRaw.push({
+      id,
+      filename: getIdeaFilename({ ...idea, id }),
+      folder: cleanFolder || undefined,
+      kind: normalizeIdeaKind(idea.kind),
+      title: typeof idea.title === 'string' && idea.title.trim() ? idea.title : '無題のアイディア',
+      status: normalizeIdeaStatus(idea.status),
+      tags: normalizeIdeaTags(idea.tags),
+      body: typeof idea.body === 'string' ? idea.body : '',
+      ...(normalizedIllustration ? { illustration: normalizedIllustration } : {}),
+      ...(normalizedIdeaImages ? { images: normalizedIdeaImages } : {}),
+      updatedAt: typeof idea.updatedAt === 'string' && idea.updatedAt.trim() ? idea.updatedAt : undefined,
+    });
+  });
+
+  const rawIdeaOrder = Array.isArray(raw.project?.ideaOrder) ? raw.project.ideaOrder : [];
+  const ideaOrderMap = new Map<string, number>();
+  rawIdeaOrder.forEach((id, idx) => {
+    if (typeof id === 'string' && id && !ideaOrderMap.has(id)) {
+      ideaOrderMap.set(id, idx);
+    }
+  });
+
+  const normalizedIdeas = [...normalizedIdeasRaw].sort((a, b) => {
+    const idxA = ideaOrderMap.get(a.id);
+    const idxB = ideaOrderMap.get(b.id);
+    if (idxA !== undefined && idxB !== undefined) return idxA - idxB;
+    if (idxA !== undefined) return -1;
+    if (idxB !== undefined) return 1;
+    return 0;
+  });
+  const normalizedIdeaOrder = normalizedIdeas.map((item) => item.id);
+
+  // Normalize illustration folders & managed illustration assets
+  const rawIllustrationFolders = Array.isArray(raw.project?.illustrationFolders)
+    ? raw.project.illustrationFolders
+    : [];
+  const rawIllustrations = Array.isArray(raw.illustrations) ? raw.illustrations : [];
+
+  const illustFolderSet = new Set<string>();
+  const orderedIllustFolders: string[] = [];
+  for (const f of rawIllustrationFolders) {
+    const clean = sanitizeIllustrationFolderName(typeof f === 'string' ? f : '');
+    if (clean && !illustFolderSet.has(clean)) {
+      illustFolderSet.add(clean);
+      orderedIllustFolders.push(clean);
+    }
+  }
+
+  const seenIllustIds = new Set<string>();
+  const seenIllustFilesByFolder = new Map<string, Set<string>>();
+  const normalizedIllustrationsRaw: IllustrationAssetData[] = [];
+
+  rawIllustrations.forEach((rawItem, index) => {
+    if (!rawItem || typeof rawItem !== 'object') return;
+    const baseId =
+      typeof rawItem.id === 'string' && rawItem.id.trim()
+        ? rawItem.id.trim()
+        : `illust_${String(index + 1).padStart(2, '0')}`;
+    let id = baseId;
+    let suffix = 2;
+    while (seenIllustIds.has(id)) {
+      id = `${baseId}_${suffix}`;
+      suffix += 1;
+    }
+    seenIllustIds.add(id);
+
+    const cleanFolder = sanitizeIllustrationFolderName(rawItem.folder);
+    if (cleanFolder && !illustFolderSet.has(cleanFolder)) {
+      illustFolderSet.add(cleanFolder);
+      orderedIllustFolders.push(cleanFolder);
+    }
+
+    const folderKey = cleanFolder || '__root__';
+    let folderFiles = seenIllustFilesByFolder.get(folderKey);
+    if (!folderFiles) {
+      folderFiles = new Set<string>();
+      seenIllustFilesByFolder.set(folderKey, folderFiles);
+    }
+    let filename = getIllustrationFilename({ id, filename: rawItem.filename });
+    const stem = filename.replace(/\.json$/i, '');
+    let fnSuffix = 2;
+    while (folderFiles.has(filename.toLowerCase())) {
+      filename = `${stem}_${fnSuffix}.json`;
+      fnSuffix += 1;
+    }
+    folderFiles.add(filename.toLowerCase());
+
+    normalizedIllustrationsRaw.push(
+      normalizeIllustrationAssetData({ ...rawItem, id }, id, filename, cleanFolder || undefined)
+    );
+  });
+
+  const rawIllustOrder = Array.isArray(raw.project?.illustrationOrder)
+    ? raw.project.illustrationOrder
+    : [];
+  const illustOrderMap = new Map<string, number>();
+  rawIllustOrder.forEach((id, idx) => {
+    if (typeof id === 'string' && id && !illustOrderMap.has(id)) {
+      illustOrderMap.set(id, idx);
+    }
+  });
+
+  const normalizedIllustrations = [...normalizedIllustrationsRaw].sort((a, b) => {
+    const idxA = illustOrderMap.get(a.id);
+    const idxB = illustOrderMap.get(b.id);
+    if (idxA !== undefined && idxB !== undefined) return idxA - idxB;
+    if (idxA !== undefined) return -1;
+    if (idxB !== undefined) return 1;
+    return 0;
+  });
+  const normalizedIllustOrder = normalizedIllustrations.map((item) => item.id);
+
   return {
     ...raw,
     project: {
       ...raw.project,
+      ideaFolders: orderedIdeaFolders,
       characterFolders: orderedFolders,
       worldFolders: orderedWorldFolders,
       sceneFolders: orderedSceneFolders,
+      illustrationFolders: orderedIllustFolders,
+      ideaOrder: normalizedIdeaOrder,
       characterOrder: normalizedCharacterOrder,
       worldOrder: normalizedWorldOrder,
       plotOrder: normalizedPlotOrder,
       sceneOrder: normalizedSceneOrder,
+      illustrationOrder: normalizedIllustOrder,
       defaultCustomCommonFields: normalizedDefaultCommonFields,
       defaultDualFields: normalizedDefaultDualFields,
       characterFieldMultiline: normalizedFieldMultiline,
       customCharacterCategories: normalizedCustomCategories,
     },
+    ideas: normalizedIdeas,
     characters: normalizedCharacters,
     worldSettings: normalizedWorldSettings,
     plots: normalizedPlots,
     scenes: normalizedScenes,
+    illustrations: normalizedIllustrations,
   };
 }
 
@@ -878,9 +1095,20 @@ export async function writeWorkspaceToDirectory(
     const folder = sanitizeSceneFolderName(scene.folder);
     const serialized = serializeSceneMarkdown(scene);
     const hasImages = Array.isArray(scene.images) && scene.images.length > 0;
-    const serializedImages = hasImages
-      ? JSON.stringify({ sceneId: scene.sceneId, images: scene.images }, null, 2)
-      : null;
+    const hasNamePages =
+      Array.isArray(scene.mangaNamePages) && scene.mangaNamePages.length > 0;
+    const serializedImages =
+      hasImages || hasNamePages
+        ? JSON.stringify(
+            {
+              sceneId: scene.sceneId,
+              ...(hasImages ? { images: scene.images } : {}),
+              ...(hasNamePages ? { mangaNamePages: scene.mangaNamePages } : {}),
+            },
+            null,
+            2
+          )
+        : null;
 
     if (folder) {
       let set = expectedSceneSubdirFiles.get(folder);
@@ -929,6 +1157,153 @@ export async function writeWorkspaceToDirectory(
       if (entry.kind === 'directory' && !expectedSceneSubdirFiles.has(entry.name)) {
         try {
           await sceneDir.removeEntry(entry.name, { recursive: true });
+        } catch {
+          // Ignore if permission or lock prevents removal
+        }
+      }
+    }
+  }
+
+  // Write ideas/*.md + optional *.images.json sidecar (with optional subfolders)
+  const ideaDir = await rootDir.getDirectoryHandle('ideas', { create: true });
+  const expectedRootIdeaFiles = new Set<string>();
+  const expectedRootIdeaImageFiles = new Set<string>();
+  const expectedIdeaSubdirFiles = new Map<string, Set<string>>();
+  const expectedIdeaSubdirImageFiles = new Map<string, Set<string>>();
+
+  for (const folder of workspace.project.ideaFolders ?? []) {
+    const clean = sanitizeIdeaFolderName(folder);
+    if (clean) {
+      expectedIdeaSubdirFiles.set(clean, new Set<string>());
+      expectedIdeaSubdirImageFiles.set(clean, new Set<string>());
+      await ideaDir.getDirectoryHandle(clean, { create: true });
+    }
+  }
+
+  for (const idea of workspace.ideas ?? []) {
+    const folder = sanitizeIdeaFolderName(idea.folder);
+    const fname = getIdeaFilename(idea);
+    const sidecarName = getIdeaImagesSidecarFilename(idea);
+    const serialized = serializeIdeaMarkdown(idea);
+    const ideaImages = normalizeReferenceImages(idea.images, MAX_IDEA_IMAGES);
+    const serializedImages =
+      ideaImages && ideaImages.length > 0
+        ? JSON.stringify({ images: ideaImages }, null, 2)
+        : null;
+
+    if (folder) {
+      let set = expectedIdeaSubdirFiles.get(folder);
+      if (!set) {
+        set = new Set<string>();
+        expectedIdeaSubdirFiles.set(folder, set);
+      }
+      let imgSet = expectedIdeaSubdirImageFiles.get(folder);
+      if (!imgSet) {
+        imgSet = new Set<string>();
+        expectedIdeaSubdirImageFiles.set(folder, imgSet);
+      }
+      set.add(fname);
+      const subDir = await ideaDir.getDirectoryHandle(folder, { create: true });
+      await writeTextFile(subDir, fname, serialized);
+      if (serializedImages) {
+        imgSet.add(sidecarName);
+        await writeTextFile(subDir, sidecarName, serializedImages);
+      }
+    } else {
+      expectedRootIdeaFiles.add(fname);
+      await writeTextFile(ideaDir, fname, serialized);
+      if (serializedImages) {
+        expectedRootIdeaImageFiles.add(sidecarName);
+        await writeTextFile(ideaDir, sidecarName, serializedImages);
+      }
+    }
+  }
+
+  await cleanupStaleFiles(ideaDir, '.md', expectedRootIdeaFiles);
+  await cleanupStaleFiles(ideaDir, '.images.json', expectedRootIdeaImageFiles);
+
+  for (const [folderName, expectedFiles] of expectedIdeaSubdirFiles.entries()) {
+    const subDir = await ideaDir.getDirectoryHandle(folderName, { create: true });
+    await cleanupStaleFiles(subDir, '.md', expectedFiles);
+    await cleanupStaleFiles(
+      subDir,
+      '.images.json',
+      expectedIdeaSubdirImageFiles.get(folderName) ?? new Set<string>()
+    );
+  }
+
+  if (typeof ideaDir.removeEntry === 'function') {
+    for await (const entry of ideaDir.values()) {
+      if (entry.kind === 'directory' && !expectedIdeaSubdirFiles.has(entry.name)) {
+        try {
+          await ideaDir.removeEntry(entry.name, { recursive: true });
+        } catch {
+          // Ignore if permission or lock prevents removal
+        }
+      }
+    }
+  }
+
+  // Write illustrations/*.json (metadata without images) + optional *.images.json sidecar
+  const illustDir = await rootDir.getDirectoryHandle('illustrations', { create: true });
+  const expectedRootIllustFiles = new Set<string>();
+  const expectedIllustSubdirFiles = new Map<string, Set<string>>();
+
+  for (const folder of workspace.project.illustrationFolders ?? []) {
+    const clean = sanitizeIllustrationFolderName(folder);
+    if (clean) {
+      expectedIllustSubdirFiles.set(clean, new Set<string>());
+      await illustDir.getDirectoryHandle(clean, { create: true });
+    }
+  }
+
+  for (const item of workspace.illustrations ?? []) {
+    const folder = sanitizeIllustrationFolderName(item.folder);
+    const fname = getIllustrationFilename(item);
+    const sidecarName = getIllustrationImagesSidecarFilename(item);
+    const { images: rawImgs, ...metaOnly } = item;
+    const serializedMeta = JSON.stringify({ ...metaOnly, filename: fname }, null, 2);
+    const normalizedImgs = normalizeReferenceImages(rawImgs, MAX_ILLUSTRATION_IMAGES);
+    const serializedImages =
+      normalizedImgs && normalizedImgs.length > 0
+        ? JSON.stringify({ images: normalizedImgs }, null, 2)
+        : null;
+
+    if (folder) {
+      let set = expectedIllustSubdirFiles.get(folder);
+      if (!set) {
+        set = new Set<string>();
+        expectedIllustSubdirFiles.set(folder, set);
+      }
+      set.add(fname);
+      const subDir = await illustDir.getDirectoryHandle(folder, { create: true });
+      await writeTextFile(subDir, fname, serializedMeta);
+      if (serializedImages) {
+        set.add(sidecarName);
+        await writeTextFile(subDir, sidecarName, serializedImages);
+      }
+    } else {
+      expectedRootIllustFiles.add(fname);
+      await writeTextFile(illustDir, fname, serializedMeta);
+      if (serializedImages) {
+        expectedRootIllustFiles.add(sidecarName);
+        await writeTextFile(illustDir, sidecarName, serializedImages);
+      }
+    }
+  }
+
+  await cleanupStaleFiles(illustDir, '.json', expectedRootIllustFiles);
+
+  for (const [folderName, expectedFiles] of expectedIllustSubdirFiles.entries()) {
+    const subDir = await illustDir.getDirectoryHandle(folderName, { create: true });
+    await cleanupStaleFiles(subDir, '.json', expectedFiles);
+  }
+
+  if (typeof illustDir.removeEntry === 'function') {
+    for await (const entry of illustDir.values()) {
+      if (entry.kind === 'directory' && !expectedIllustSubdirFiles.has(entry.name)) {
+        try {
+          await illustDir.removeEntry(entry.name, { recursive: true });
         } catch {
           // Ignore if permission or lock prevents removal
         }
@@ -1080,7 +1455,10 @@ export async function readWorkspaceFromDirectory(
     const discoveredSceneFolders: string[] = [];
     const readSceneFolderEntries = async (dir: FSDirectoryHandle, folderName?: string) => {
       const mdScenes: SceneData[] = [];
-      const sidecarByMdName = new Map<string, unknown>();
+      const sidecarByMdName = new Map<
+        string,
+        { images?: unknown; mangaNamePages?: unknown }
+      >();
 
       for await (const entry of dir.values()) {
         if (entry.kind === 'file' && entry.name.endsWith('.md')) {
@@ -1096,17 +1474,17 @@ export async function readWorkspaceFromDirectory(
         } else if (entry.kind === 'file' && entry.name.endsWith('.images.json')) {
           try {
             const f = await entry.getFile();
-            const parsed = safeJsonParse<{ sceneId?: string; images?: unknown } | unknown[]>(
-              await f.text()
-            );
-            const rawImages = Array.isArray(parsed)
-              ? parsed
-              : parsed && typeof parsed === 'object'
-                ? parsed.images
-                : undefined;
-            if (Array.isArray(rawImages)) {
-              const expectedMdName = entry.name.replace(/\.images\.json$/i, '.md').toLowerCase();
-              sidecarByMdName.set(expectedMdName, rawImages);
+            const parsed = safeJsonParse<
+              { sceneId?: string; images?: unknown; mangaNamePages?: unknown } | unknown[]
+            >(await f.text());
+            const expectedMdName = entry.name.replace(/\.images\.json$/i, '.md').toLowerCase();
+            if (Array.isArray(parsed)) {
+              sidecarByMdName.set(expectedMdName, { images: parsed });
+            } else if (parsed && typeof parsed === 'object') {
+              sidecarByMdName.set(expectedMdName, {
+                images: parsed.images,
+                mangaNamePages: parsed.mangaNamePages,
+              });
             }
           } catch {
             // Skip malformed scene images sidecar
@@ -1122,9 +1500,14 @@ export async function readWorkspaceFromDirectory(
 
       for (const sc of mdScenes) {
         const key = sc.filename.toLowerCase();
-        const rawImgs = sidecarByMdName.get(key);
-        const normalizedImgs = normalizeReferenceImages(rawImgs, MAX_SCENE_IMAGES);
-        scenes.push(normalizedImgs ? { ...sc, images: normalizedImgs } : sc);
+        const sidecar = sidecarByMdName.get(key);
+        const normalizedImgs = normalizeReferenceImages(sidecar?.images, MAX_SCENE_IMAGES);
+        const normalizedNames = normalizeMangaNamePages(sidecar?.mangaNamePages);
+        scenes.push({
+          ...sc,
+          ...(normalizedImgs ? { images: normalizedImgs } : {}),
+          ...(normalizedNames ? { mangaNamePages: normalizedNames } : {}),
+        });
       }
     };
 
@@ -1143,18 +1526,169 @@ export async function readWorkspaceFromDirectory(
       ])
     );
 
+    const ideas: IdeaNoteData[] = [];
+    const discoveredIdeaFolders: string[] = [];
+
+    const readIdeaFolderEntries = async (
+      dirHandle: FSDirectoryHandle,
+      folderName: string | undefined
+    ) => {
+      const mdIdeas: IdeaNoteData[] = [];
+      const sidecarByMdName = new Map<string, unknown>();
+
+      for await (const entry of dirHandle.values()) {
+        if (entry.kind === 'file' && entry.name.endsWith('.md')) {
+          try {
+            const f = await entry.getFile();
+            const parsed = parseIdeaMarkdown(entry.name, await f.text());
+            mdIdeas.push({ ...parsed, folder: folderName, filename: entry.name });
+          } catch {
+            // Skip unreadable idea file
+          }
+        } else if (entry.kind === 'file' && entry.name.toLowerCase().endsWith('.images.json')) {
+          try {
+            const f = await entry.getFile();
+            const parsed = safeJsonParse<unknown>(await f.text());
+            const rawImgs = Array.isArray(parsed)
+              ? parsed
+              : parsed && typeof parsed === 'object'
+                ? (parsed as Record<string, unknown>).images
+                : undefined;
+            if (Array.isArray(rawImgs)) {
+              const mdKey = entry.name.replace(/\.images\.json$/i, '.md').toLowerCase();
+              sidecarByMdName.set(mdKey, rawImgs);
+            }
+          } catch {
+            // Skip unreadable idea images sidecar
+          }
+        } else if (entry.kind === 'directory' && folderName === undefined) {
+          const subFolderName = sanitizeIdeaFolderName(entry.name);
+          if (subFolderName) {
+            discoveredIdeaFolders.push(subFolderName);
+            await readIdeaFolderEntries(entry, subFolderName);
+          }
+        }
+      }
+
+      for (const item of mdIdeas) {
+        const key = (item.filename ?? '').toLowerCase();
+        const rawImgs = sidecarByMdName.get(key);
+        const normalizedImgs = normalizeReferenceImages(rawImgs, MAX_IDEA_IMAGES);
+        ideas.push(normalizedImgs ? { ...item, images: normalizedImgs } : item);
+      }
+    };
+
+    try {
+      const ideaDir = await rootDir.getDirectoryHandle('ideas');
+      await readIdeaFolderEntries(ideaDir, undefined);
+      ideas.sort((a, b) =>
+        getIdeaRelativePath(a).localeCompare(getIdeaRelativePath(b), 'ja')
+      );
+    } catch {
+      // Optional folder
+    }
+
+    const mergedIdeaFolders = Array.from(
+      new Set([
+        ...(project.ideaFolders ?? []).map(sanitizeIdeaFolderName).filter(Boolean),
+        ...discoveredIdeaFolders,
+      ])
+    );
+
+    const illustrations: IllustrationAssetData[] = [];
+    const discoveredIllustFolders: string[] = [];
+
+    const readIllustFolderEntries = async (
+      dirHandle: FSDirectoryHandle,
+      folderName: string | undefined
+    ) => {
+      const metaEntries: Array<{ filename: string; data: Partial<IllustrationAssetData> }> = [];
+      const sidecarByJsonName = new Map<string, unknown>();
+
+      for await (const entry of dirHandle.values()) {
+        if (entry.kind === 'file' && entry.name.toLowerCase().endsWith('.images.json')) {
+          try {
+            const f = await entry.getFile();
+            const parsed = safeJsonParse<unknown>(await f.text());
+            const rawImgs = Array.isArray(parsed)
+              ? parsed
+              : parsed && typeof parsed === 'object'
+                ? (parsed as Record<string, unknown>).images
+                : undefined;
+            if (Array.isArray(rawImgs)) {
+              const jsonKey = entry.name.replace(/\.images\.json$/i, '.json').toLowerCase();
+              sidecarByJsonName.set(jsonKey, rawImgs);
+            }
+          } catch {
+            // Skip unreadable sidecar
+          }
+        } else if (entry.kind === 'file' && entry.name.toLowerCase().endsWith('.json')) {
+          try {
+            const f = await entry.getFile();
+            const parsed = safeJsonParse<Partial<IllustrationAssetData>>(await f.text());
+            if (parsed && typeof parsed === 'object') {
+              metaEntries.push({ filename: entry.name, data: parsed });
+            }
+          } catch {
+            // Skip unreadable illustration metadata file
+          }
+        } else if (entry.kind === 'directory' && folderName === undefined) {
+          const subFolderName = sanitizeIllustrationFolderName(entry.name);
+          if (subFolderName) {
+            discoveredIllustFolders.push(subFolderName);
+            await readIllustFolderEntries(entry, subFolderName);
+          }
+        }
+      }
+
+      for (const { filename, data } of metaEntries) {
+        const stem = filename.replace(/\.json$/i, '') || 'illust';
+        const sidecarImgs = sidecarByJsonName.get(filename.toLowerCase());
+        const combinedImages = sidecarImgs ?? data.images;
+        illustrations.push(
+          normalizeIllustrationAssetData(
+            { ...data, images: combinedImages as IllustrationAssetData['images'] },
+            stem,
+            filename,
+            folderName
+          )
+        );
+      }
+    };
+
+    try {
+      const illustDir = await rootDir.getDirectoryHandle('illustrations');
+      await readIllustFolderEntries(illustDir, undefined);
+      illustrations.sort((a, b) =>
+        getIllustrationRelativePath(a).localeCompare(getIllustrationRelativePath(b), 'ja')
+      );
+    } catch {
+      // Optional folder
+    }
+
+    const mergedIllustFolders = Array.from(
+      new Set([
+        ...(project.illustrationFolders ?? []).map(sanitizeIllustrationFolderName).filter(Boolean),
+        ...discoveredIllustFolders,
+      ])
+    );
+
     if (!project || !project.title) return null;
     return normalizeWorkspace({
       project: {
         ...project,
+        ideaFolders: mergedIdeaFolders,
         characterFolders: mergedFolders,
         ...(mergedWorldFolders !== undefined ? { worldFolders: mergedWorldFolders } : {}),
         sceneFolders: mergedSceneFolders,
+        illustrationFolders: mergedIllustFolders,
       },
+      ideas,
       characters,
       worldSettings,
       plots,
       scenes,
+      illustrations,
     });
   } catch {
     return null;

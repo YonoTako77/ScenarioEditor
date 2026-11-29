@@ -2,12 +2,15 @@ import type {
   CharacterCommon,
   CharacterData,
   CharacterRelation,
+  IdeaNoteData,
+  IllustrationAssetData,
   PlotCard,
   PlotCardConnection,
   PlotCardPosition,
   PlotCardStatus,
   PlotData,
   PlotScope,
+  ReferenceImage,
   SceneData,
   ScenarioWorkspace,
   SelectedItem,
@@ -16,24 +19,40 @@ import type {
   WorldSettingData,
 } from '../types/scenario';
 import {
+  MAX_IDEA_IMAGES,
+  MAX_ILLUSTRATION_IMAGES,
   MAX_REFERENCE_IMAGES,
   MAX_SCENE_IMAGES,
+  compressImageFileToDataUrl,
+  deriveImageLabelFromFilename,
   normalizeReferenceImages,
 } from './imageUtils';
+import { parseIdeaMarkdown } from './ideaUtils';
+import { normalizeIllustrationAssetData } from './illustrationUtils';
 import { parseSceneMarkdown } from './scenarioEngine';
 import {
   getCharacterFilename,
+  getIdeaFilename,
+  getIllustrationFilename,
   getPlotFilename,
   getSceneFilename,
   getWorldFilename,
   normalizeWorkspace,
   sanitizeCharacterFolderName,
   sanitizeFilename,
+  sanitizeIdeaFolderName,
+  sanitizeIllustrationFolderName,
   sanitizeSceneFolderName,
   sanitizeWorldFolderName,
 } from './storageManager';
 
-export type ImportEntityType = 'character' | 'world' | 'plot' | 'scene';
+export type ImportEntityType =
+  | 'idea'
+  | 'character'
+  | 'world'
+  | 'plot'
+  | 'scene'
+  | 'illustration';
 
 export interface ImportNotification {
   id: number;
@@ -1039,6 +1058,323 @@ async function importSceneFiles(
   };
 }
 
+async function importIdeaFiles(
+  files: File[],
+  workspace: ScenarioWorkspace,
+  targetFolder?: string
+): Promise<ImportExecutionResult> {
+  const resolvedFolder = sanitizeIdeaFolderName(targetFolder) || undefined;
+  const existingIdeas = workspace.ideas ?? [];
+  const usedIds = new Set(existingIdeas.map((item) => item.id));
+  const folderFileSet = new Set(
+    existingIdeas
+      .filter((item) => (sanitizeIdeaFolderName(item.folder) || undefined) === resolvedFolder)
+      .map((item) => getIdeaFilename(item).toLowerCase())
+  );
+
+  const importedIdeas: IdeaNoteData[] = [];
+  const importedNames: string[] = [];
+  const errors: string[] = [];
+
+  const textFiles: File[] = [];
+  const sidecarFiles: File[] = [];
+  for (const file of files) {
+    if (/\.images\.json$/i.test(file.name)) {
+      sidecarFiles.push(file);
+    } else if (/\.(md|txt)$/i.test(file.name)) {
+      textFiles.push(file);
+    } else {
+      errors.push(`${file.name}: アイディアは .md / .txt（または対応する .images.json）を選択してください。`);
+    }
+  }
+
+  const sidecarByStem = new Map<string, unknown>();
+  for (const sf of sidecarFiles) {
+    if (sf.size > MAX_IMPORT_FILE_BYTES) continue;
+    try {
+      const parsed = safeParseJsonAny(await sf.text());
+      const rawImgs = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object'
+          ? (parsed as Record<string, unknown>).images
+          : undefined;
+      if (Array.isArray(rawImgs)) {
+        const stem = sf.name.replace(/\.images\.json$/i, '').toLowerCase();
+        sidecarByStem.set(stem, rawImgs);
+      }
+    } catch {
+      // Ignore unreadable sidecar
+    }
+  }
+
+  for (const file of textFiles) {
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      errors.push(`${file.name}: ファイルサイズが大きすぎます（上限20MB）。`);
+      continue;
+    }
+
+    let rawContent = '';
+    try {
+      rawContent = stripBom(await file.text()).replace(/\r\n/g, '\n');
+    } catch {
+      errors.push(`${file.name}: ファイルの読み込みに失敗しました。`);
+      continue;
+    }
+
+    const originalStem = file.name.replace(/\.(md|txt)$/i, '').trim();
+    const mdName = sanitizeFilename(originalStem || 'idea', 'idea', '.md');
+    const parsed = parseIdeaMarkdown(mdName, rawContent);
+
+    const newId = makeUniqueId(parsed.id || originalStem || 'idea', usedIds, 'idea');
+    const filename = makeUniqueFilename(
+      parsed.filename || mdName,
+      '.md',
+      folderFileSet,
+      newId
+    );
+
+    const matchedSidecar = sidecarByStem.get(originalStem.toLowerCase());
+    const normalizedImgs = normalizeReferenceImages(matchedSidecar, MAX_IDEA_IMAGES);
+
+    const nextIdea: IdeaNoteData = {
+      ...parsed,
+      id: newId,
+      filename,
+      folder: resolvedFolder,
+      title: parsed.title?.trim() || originalStem || newId,
+      ...(normalizedImgs ? { images: normalizedImgs } : {}),
+      updatedAt: parsed.updatedAt ?? new Date().toISOString(),
+    };
+
+    importedIdeas.push(nextIdea);
+    importedNames.push(nextIdea.title);
+  }
+
+  if (importedIdeas.length === 0) {
+    return {
+      nextWorkspace: workspace,
+      importedCount: 0,
+      notification: buildNotification([], errors, 'アイディアを読み込めませんでした。'),
+    };
+  }
+
+  const nextIdeas = [...existingIdeas, ...importedIdeas];
+  const nextFolders = [...(workspace.project.ideaFolders ?? [])];
+  if (resolvedFolder && !nextFolders.includes(resolvedFolder)) {
+    nextFolders.push(resolvedFolder);
+  }
+
+  const nextWorkspace = normalizeWorkspace({
+    ...workspace,
+    ideas: nextIdeas,
+    project: {
+      ...workspace.project,
+      ideaFolders: nextFolders,
+      ideaOrder: nextIdeas.map((item) => item.id),
+    },
+  });
+
+  return {
+    nextWorkspace,
+    importedCount: importedIdeas.length,
+    firstSelectedItem: { type: 'idea', id: importedIdeas[0].id },
+    notification: buildNotification(importedNames, errors, 'アイディアを読み込めませんでした。'),
+  };
+}
+
+async function importIllustrationFiles(
+  files: File[],
+  workspace: ScenarioWorkspace,
+  targetFolder?: string
+): Promise<ImportExecutionResult> {
+  const resolvedFolder = sanitizeIllustrationFolderName(targetFolder) || undefined;
+  const existing = workspace.illustrations ?? [];
+  const usedIds = new Set(existing.map((item) => item.id));
+  const folderFileSet = new Set(
+    existing
+      .filter(
+        (item) => (sanitizeIllustrationFolderName(item.folder) || undefined) === resolvedFolder
+      )
+      .map((item) => getIllustrationFilename(item).toLowerCase())
+  );
+
+  const importedItems: IllustrationAssetData[] = [];
+  const importedNames: string[] = [];
+  const errors: string[] = [];
+
+  const metaJsonFiles: File[] = [];
+  const sidecarFiles: File[] = [];
+  const directImageFiles: File[] = [];
+
+  for (const file of files) {
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith('.images.json')) {
+      sidecarFiles.push(file);
+    } else if (lower.endsWith('.json')) {
+      metaJsonFiles.push(file);
+    } else if (
+      file.type.startsWith('image/') ||
+      /\.(png|jpe?g|webp|gif)$/i.test(lower)
+    ) {
+      directImageFiles.push(file);
+    } else {
+      errors.push(
+        `${file.name}: イラスト管理は画像ファイル(.png/.jpg/.webp/.gif)または .json（＋.images.json）に対応しています。`
+      );
+    }
+  }
+
+  const sidecarByStem = new Map<string, unknown>();
+  for (const sf of sidecarFiles) {
+    if (sf.size > MAX_IMPORT_FILE_BYTES) continue;
+    try {
+      const parsed = safeParseJsonAny(await sf.text());
+      const rawImgs = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object'
+          ? (parsed as Record<string, unknown>).images
+          : undefined;
+      if (Array.isArray(rawImgs)) {
+        const stem = sf.name.replace(/\.images\.json$/i, '').toLowerCase();
+        sidecarByStem.set(stem, rawImgs);
+      }
+    } catch {
+      // Ignore unreadable sidecar
+    }
+  }
+
+  // 1. Import JSON metadata (+ optional .images.json sidecar)
+  for (const file of metaJsonFiles) {
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      errors.push(`${file.name}: ファイルサイズが大きすぎます（上限20MB）。`);
+      continue;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = safeParseJsonAny(stripBom(await file.text()));
+    } catch {
+      errors.push(`${file.name}: JSON の読み込みに失敗しました。`);
+      continue;
+    }
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      errors.push(`${file.name}: 有効なイラスト管理 JSON ではありません。`);
+      continue;
+    }
+
+    const obj = parsed as Partial<IllustrationAssetData>;
+    const originalStem = file.name.replace(/\.json$/i, '').trim();
+    const newId = makeUniqueId(obj.id || originalStem || 'illust', usedIds, 'illust');
+    const filename = makeUniqueFilename(
+      obj.filename || `${originalStem || newId}.json`,
+      '.json',
+      folderFileSet,
+      newId
+    );
+
+    const sidecarImgs = sidecarByStem.get(originalStem.toLowerCase());
+    const combinedImgs = normalizeReferenceImages(
+      sidecarImgs ?? obj.images,
+      MAX_ILLUSTRATION_IMAGES
+    );
+
+    const nextItem = normalizeIllustrationAssetData(
+      {
+        ...obj,
+        id: newId,
+        images: combinedImgs,
+        updatedAt: obj.updatedAt ?? new Date().toISOString(),
+      },
+      newId,
+      filename,
+      resolvedFolder
+    );
+
+    importedItems.push(nextItem);
+    importedNames.push(nextItem.title);
+  }
+
+  // 2. Option 5: Direct image drop -> auto-create illustration asset item per image
+  for (let idx = 0; idx < directImageFiles.length; idx += 1) {
+    const file = directImageFiles[idx];
+    try {
+      const compressed = await compressImageFileToDataUrl(file);
+      const cleanStem = file.name.replace(/\.[^.]+$/, '').trim() || `illust_${idx + 1}`;
+      const label = deriveImageLabelFromFilename(file.name, idx + 1);
+      const newId = makeUniqueId(cleanStem, usedIds, 'illust');
+      const filename = makeUniqueFilename(`${cleanStem}.json`, '.json', folderFileSet, newId);
+      const imgId = `img_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+      const isRoughName = /(ラフ|rough|sketch|下描き|アタリ)/i.test(cleanStem);
+
+      const refImg: ReferenceImage = {
+        id: imgId,
+        label,
+        visibility: workspace.project.activeMode === 'adult' ? 'adult_only' : 'common',
+        dataUrl: compressed.dataUrl,
+        width: compressed.width,
+        height: compressed.height,
+        createdAt: new Date().toISOString(),
+      };
+
+      const nextItem = normalizeIllustrationAssetData(
+        {
+          id: newId,
+          title: label,
+          purpose: 'illustration',
+          status: isRoughName ? 'rough' : 'done',
+          visibility: workspace.project.activeMode === 'adult' ? 'adult_only' : 'common',
+          mainImageId: imgId,
+          images: [refImg],
+          sourceFileMemo: file.name,
+          updatedAt: new Date().toISOString(),
+        },
+        newId,
+        filename,
+        resolvedFolder
+      );
+
+      importedItems.push(nextItem);
+      importedNames.push(nextItem.title);
+    } catch (err) {
+      errors.push(
+        `${file.name}: ${err instanceof Error ? err.message : '画像の読み込みに失敗しました。'}`
+      );
+    }
+  }
+
+  if (importedItems.length === 0) {
+    return {
+      nextWorkspace: workspace,
+      importedCount: 0,
+      notification: buildNotification([], errors, 'イラストを読み込めませんでした。'),
+    };
+  }
+
+  const nextIllustrations = [...existing, ...importedItems];
+  const nextFolders = [...(workspace.project.illustrationFolders ?? [])];
+  if (resolvedFolder && !nextFolders.includes(resolvedFolder)) {
+    nextFolders.push(resolvedFolder);
+  }
+
+  const nextWorkspace = normalizeWorkspace({
+    ...workspace,
+    illustrations: nextIllustrations,
+    project: {
+      ...workspace.project,
+      illustrationFolders: nextFolders,
+      illustrationOrder: nextIllustrations.map((item) => item.id),
+    },
+  });
+
+  return {
+    nextWorkspace,
+    importedCount: importedItems.length,
+    firstSelectedItem: { type: 'illustration', id: importedItems[0].id },
+    notification: buildNotification(importedNames, errors, 'イラストを読み込めませんでした。'),
+  };
+}
+
 export async function importFilesIntoWorkspace(
   type: ImportEntityType,
   files: File[],
@@ -1058,6 +1394,8 @@ export async function importFilesIntoWorkspace(
   }
 
   switch (type) {
+    case 'idea':
+      return importIdeaFiles(files, workspace, targetFolder);
     case 'character':
       return importCharacterFiles(files, workspace, targetFolder);
     case 'world':
@@ -1066,5 +1404,7 @@ export async function importFilesIntoWorkspace(
       return importPlotFiles(files, workspace);
     case 'scene':
       return importSceneFiles(files, workspace, targetFolder);
+    case 'illustration':
+      return importIllustrationFiles(files, workspace, targetFolder);
   }
 }

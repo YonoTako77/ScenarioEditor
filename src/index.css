@@ -71,3 +71,27 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(100, 116, 139, 0.45);
 }
+
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  .manga-name-print-sheet,
+  .manga-name-print-sheet * {
+    visibility: visible;
+  }
+  .manga-name-print-sheet {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: auto;
+    overflow: visible !important;
+    background: #ffffff !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+  .manga-name-no-print {
+    display: none !important;
+  }
+}
+

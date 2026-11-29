@@ -25,6 +25,7 @@ import {
   LayoutGrid,
   ListTree,
   MessageSquarePlus,
+  PenTool,
   Plus,
   Sparkles,
   Trash2,
@@ -33,6 +34,8 @@ import {
 import type {
   ActiveMode,
   CharacterData,
+  IdeaNoteData,
+  IllustrationAssetData,
   MangaBindingDirection,
   MangaPage,
   MangaPanel,
@@ -69,6 +72,16 @@ import {
   serializeMangaMarkdown,
 } from '../utils/mangaEngine';
 import {
+  getMangaNameForPage,
+  reorderMangaNamePages,
+  shiftMangaNamePagesOnDelete,
+  shiftMangaNamePagesOnInsert,
+} from '../utils/mangaNameUtils';
+import {
+  MangaNameStudio,
+  type MangaNameRegisterPagePayload,
+} from './MangaNameStudio';
+import {
   MangaPanelImageStrip,
   PanelImagePickerModal,
   RichScenePreview,
@@ -79,7 +92,7 @@ export interface MangaScriptEditorHandle {
   insertAtCursor: (text: string, placeCaretBefore?: string) => void;
 }
 
-type MangaSubView = 'structured' | 'daiwari' | 'markdown' | 'preview';
+type MangaSubView = 'structured' | 'daiwari' | 'name' | 'markdown' | 'preview';
 
 interface FocusedFieldTarget {
   kind: 'visual' | 'speech' | 'sfx' | 'note';
@@ -133,10 +146,18 @@ interface MangaScriptEditorPaneProps {
   scene: SceneData;
   characters: CharacterData[];
   worldSettings: WorldSettingData[];
+  ideas?: IdeaNoteData[];
+  illustrations?: IllustrationAssetData[];
   activeMode: ActiveMode;
+  pendingNamePageJump?: { sceneId: string; pageIndex: number; nonce: number } | null;
   onUpdateScene: (updated: SceneData) => void;
   onCursorChange: (cursorIndex: number) => void;
   onOpenMangaExport: (tab?: 'csp' | 'script') => void;
+  onRegisterNameToIllustrations?: (
+    scene: SceneData,
+    payloads: MangaNameRegisterPagePayload[]
+  ) => { createdCount: number; updatedCount: number; firstIllustrationId?: string };
+  onOpenIllustration?: (illustrationId: string) => void;
 }
 
 export const MangaScriptEditorPane = forwardRef<
@@ -149,14 +170,23 @@ export const MangaScriptEditorPane = forwardRef<
       scene,
       characters,
       worldSettings,
+      ideas = [],
+      illustrations = [],
       activeMode,
+      pendingNamePageJump,
       onUpdateScene,
       onCursorChange,
       onOpenMangaExport,
+      onRegisterNameToIllustrations,
+      onOpenIllustration,
     },
     ref
   ) => {
     const [subView, setSubView] = useState<MangaSubView>('structured');
+    const [nameTargetPage, setNameTargetPage] = useState<{ pageIndex: number; nonce: number }>({
+      pageIndex: 0,
+      nonce: 0,
+    });
     const [previewTab, setPreviewTab] = useState<'script' | 'csp'>('script');
     const [collapsedPages, setCollapsedPages] = useState<Record<number, boolean>>({});
     const [draggingPageIndex, setDraggingPageIndex] = useState<number | null>(null);
@@ -226,6 +256,27 @@ export const MangaScriptEditorPane = forwardRef<
       lastFocusedRef.current = null;
       setCollapsedPages({});
     }, [scene.sceneId]);
+
+    // External jump to Name Studio on a specific page (e.g., from ideas/ promote)
+    useEffect(() => {
+      if (pendingNamePageJump && pendingNamePageJump.sceneId === scene.sceneId) {
+        setSubView('name');
+        setNameTargetPage({
+          pageIndex: pendingNamePageJump.pageIndex,
+          nonce: pendingNamePageJump.nonce,
+        });
+      }
+    }, [pendingNamePageJump, scene.sceneId]);
+
+    const openNameStudioAtPage = useCallback((pageIndex: number) => {
+      setNameTargetPage((prev) => ({ pageIndex, nonce: prev.nonce + 1 }));
+      setSubView('name');
+    }, []);
+
+    const drawnNamePageCount = useMemo(
+      () => (scene.mangaNamePages ?? []).filter((p) => Boolean(p.dataUrl)).length,
+      [scene.mangaNamePages]
+    );
 
     const scrollToPage = useCallback((pageIndex: number) => {
       setSubView('structured');
@@ -391,12 +442,23 @@ export const MangaScriptEditorPane = forwardRef<
       };
       const next = [...pages];
       next.splice(pageIndex + 1, 0, cloned);
-      commitPages(next);
+      const nextNamePages = shiftMangaNamePagesOnInsert(scene.mangaNamePages, pageIndex + 1);
+      onUpdateScene({
+        ...scene,
+        body: serializeMangaMarkdown(next),
+        mangaNamePages: nextNamePages,
+      });
     };
 
     const deletePage = (pageIndex: number) => {
       if (pages.length <= 1) return;
-      commitPages(pages.filter((_, idx) => idx !== pageIndex));
+      const next = pages.filter((_, idx) => idx !== pageIndex);
+      const nextNamePages = shiftMangaNamePagesOnDelete(scene.mangaNamePages, pageIndex);
+      onUpdateScene({
+        ...scene,
+        body: serializeMangaMarkdown(next),
+        mangaNamePages: nextNamePages,
+      });
     };
 
     const movePage = (fromIndex: number, toIndex: number) => {
@@ -412,7 +474,12 @@ export const MangaScriptEditorPane = forwardRef<
       const next = [...pages];
       const [moved] = next.splice(fromIndex, 1);
       next.splice(toIndex, 0, moved);
-      commitPages(next);
+      const nextNamePages = reorderMangaNamePages(scene.mangaNamePages, fromIndex, toIndex);
+      onUpdateScene({
+        ...scene,
+        body: serializeMangaMarkdown(next),
+        mangaNamePages: nextNamePages,
+      });
     };
 
     const updatePageNote = (pageIndex: number, note: string) => {
@@ -661,6 +728,7 @@ export const MangaScriptEditorPane = forwardRef<
 
       const { page, pageIndex, info } = slot;
       const stats = countPageStats(page);
+      const nameAsset = getMangaNameForPage(scene, pageIndex);
       const isDragging = draggingPageIndex === pageIndex;
       const isDragOver = dragOverPageIndex === pageIndex && draggingPageIndex !== pageIndex;
       const panelWarn = stats.panelCount > MANGA_PAGE_PANEL_WARNING_LIMIT;
@@ -730,15 +798,31 @@ export const MangaScriptEditorPane = forwardRef<
               >
                 {info.shortLabel}
               </span>
+              {nameAsset?.linkedIllustrationId && (
+                <span
+                  title="イラスト管理へ原稿登録済み"
+                  className="text-[10px] font-medium text-emerald-700"
+                >
+                  原稿済
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
+                onClick={() => openNameStudioAtPage(pageIndex)}
+                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-100"
+              >
+                <PenTool className="h-2.5 w-2.5" />
+                <span>ネーム</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => scrollToPage(pageIndex)}
                 className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-50"
               >
-                編集へ
+                脚本へ
               </button>
               {pages.length > 1 && (
                 <button
@@ -753,45 +837,72 @@ export const MangaScriptEditorPane = forwardRef<
             </div>
           </div>
 
-          {/* Editable Page Summary / Hook */}
-          <div className="mt-2">
-            <textarea
-              rows={2}
-              value={page.note}
-              onChange={(e) => updatePageNote(pageIndex, e.target.value)}
-              placeholder={
-                info.isTurnPage
-                  ? 'このページの要約・めくり（引き）の狙い...'
-                  : 'このページの展開メモ・要約...'
+          {/* Option 4: Name Thumbnail + Note & Panel Preview Side-by-Side */}
+          <div className="mt-2 flex flex-1 gap-2.5">
+            <button
+              type="button"
+              onClick={() => openNameStudioAtPage(pageIndex)}
+              title={
+                nameAsset?.dataUrl
+                  ? `P${info.pageNumber} のネームを編集`
+                  : `P${info.pageNumber} のネームを描き始める`
               }
-              className="w-full resize-none rounded border border-slate-200/80 bg-slate-50/60 px-2 py-1 text-[11px] leading-snug text-slate-800 placeholder:text-slate-400 focus:border-slate-400 focus:bg-white focus:outline-none"
-            />
-          </div>
-
-          {/* Compact Panel Preview */}
-          <div className="mt-2 flex-1 space-y-1 text-[11px] text-slate-600">
-            {page.panels.slice(0, 3).map((pn, idx) => {
-              const firstSpeech = pn.speeches.find((s) => s.text.trim());
-              return (
-                <div
-                  key={pn.id}
-                  className="truncate rounded bg-slate-50 px-2 py-0.5 text-[10px] text-slate-600"
-                >
-                  <span className="font-code text-slate-400 mr-1">[{idx + 1}]</span>
-                  <span>
-                    {pn.visual.trim() ||
-                      (firstSpeech
-                        ? `${firstSpeech.speaker ? `${firstSpeech.speaker}: ` : ''}${firstSpeech.text}`
-                        : '（未入力）')}
-                  </span>
+              className="group relative aspect-[708/1000] w-20 shrink-0 self-start overflow-hidden rounded border border-slate-200 bg-slate-50 hover:border-slate-400 transition-colors"
+            >
+              {nameAsset?.dataUrl ? (
+                <img
+                  src={nameAsset.dataUrl}
+                  alt={`P${info.pageNumber} ネームサムネイル`}
+                  className="h-full w-full bg-white object-contain"
+                />
+              ) : (
+                <div className="flex h-full w-full flex-col items-center justify-center gap-1 p-1 text-[9px] text-slate-400">
+                  <PenTool className="h-3.5 w-3.5 opacity-40" />
+                  <span>ネーム未作画</span>
                 </div>
-              );
-            })}
-            {page.panels.length > 3 && (
-              <div className="pl-1 text-[10px] text-slate-400">
-                …ほか {page.panels.length - 3} コマ
+              )}
+            </button>
+
+            <div className="flex min-w-0 flex-1 flex-col">
+              {/* Editable Page Summary / Hook */}
+              <textarea
+                rows={2}
+                value={page.note}
+                onChange={(e) => updatePageNote(pageIndex, e.target.value)}
+                placeholder={
+                  info.isTurnPage
+                    ? 'このページの要約・めくり（引き）の狙い...'
+                    : 'このページの展開メモ・要約...'
+                }
+                className="w-full resize-none rounded border border-slate-200/80 bg-slate-50/60 px-2 py-1 text-[11px] leading-snug text-slate-800 placeholder:text-slate-400 focus:border-slate-400 focus:bg-white focus:outline-none"
+              />
+
+              {/* Compact Panel Preview */}
+              <div className="mt-2 flex-1 space-y-1 text-[11px] text-slate-600">
+                {page.panels.slice(0, 3).map((pn, idx) => {
+                  const firstSpeech = pn.speeches.find((s) => s.text.trim());
+                  return (
+                    <div
+                      key={pn.id}
+                      className="truncate rounded bg-slate-50 px-2 py-0.5 text-[10px] text-slate-600"
+                    >
+                      <span className="font-code text-slate-400 mr-1">[{idx + 1}]</span>
+                      <span>
+                        {pn.visual.trim() ||
+                          (firstSpeech
+                            ? `${firstSpeech.speaker ? `${firstSpeech.speaker}: ` : ''}${firstSpeech.text}`
+                            : '（未入力）')}
+                      </span>
+                    </div>
+                  );
+                })}
+                {page.panels.length > 3 && (
+                  <div className="pl-1 text-[10px] text-slate-400">
+                    …ほか {page.panels.length - 3} コマ
+                  </div>
+                )}
               </div>
-            )}
+            </div>
           </div>
 
           {/* Page Density Metrics */}
@@ -849,6 +960,29 @@ export const MangaScriptEditorPane = forwardRef<
               >
                 <LayoutGrid className="h-3.5 w-3.5" />
                 <span>台割（見開き）</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSubView('name')}
+                className={`flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  subView === 'name'
+                    ? isAdult
+                      ? 'bg-rose-700 text-white'
+                      : 'bg-slate-800 text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <PenTool className="h-3.5 w-3.5" />
+                <span>ネーム</span>
+                {drawnNamePageCount > 0 && (
+                  <span
+                    className={`font-code text-[10px] tabular-nums ${
+                      subView === 'name' ? 'text-white/80' : 'text-slate-400'
+                    }`}
+                  >
+                    {drawnNamePageCount}/{pages.length}
+                  </span>
+                )}
               </button>
               <button
                 type="button"
@@ -1285,6 +1419,7 @@ export const MangaScriptEditorPane = forwardRef<
                                   scene={scene}
                                   characters={characters}
                                   worldSettings={worldSettings}
+                                  illustrations={illustrations}
                                   activeMode={activeMode}
                                   onRemoveTag={(rawTag) => {
                                     const nextVisual = panel.visual
@@ -1618,6 +1753,35 @@ export const MangaScriptEditorPane = forwardRef<
           </div>
         )}
 
+        {/* VIEW 2.5: Name Storyboard Studio (配置案A + 方式案① + Options 1-3, 5 + 保存案A) */}
+        {subView === 'name' && (
+          <MangaNameStudio
+            scene={scene}
+            pages={pages}
+            characters={characters}
+            worldSettings={worldSettings}
+            ideas={ideas}
+            illustrations={illustrations}
+            activeMode={activeMode}
+            binding={binding}
+            startPage={startPage}
+            initialPageIndex={nameTargetPage.pageIndex}
+            initialJumpNonce={nameTargetPage.nonce}
+            onUpdateScene={onUpdateScene}
+            onAddPage={addPage}
+            onUpdatePageNote={updatePageNote}
+            onAddPanel={addPanel}
+            onUpdatePanel={updatePanel}
+            onAddSpeech={addSpeech}
+            onUpdateSpeech={updateSpeech}
+            onRegisterNameToIllustrations={
+              onRegisterNameToIllustrations ??
+              (() => ({ createdCount: 0, updatedCount: 0 }))
+            }
+            onOpenIllustration={onOpenIllustration ?? (() => undefined)}
+          />
+        )}
+
         {/* VIEW 3: Raw Markdown Bidirectional Editor */}
         {subView === 'markdown' && (
           <div className="flex min-h-0 flex-1 flex-col bg-white">
@@ -1693,6 +1857,7 @@ export const MangaScriptEditorPane = forwardRef<
                     scene={scene}
                     characters={characters}
                     worldSettings={worldSettings}
+                    illustrations={illustrations}
                     activeMode={activeMode}
                     monospace
                   />

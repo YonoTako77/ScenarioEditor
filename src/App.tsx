@@ -10,8 +10,13 @@ import {
   type CustomCommonFieldTemplate,
   type DualProfileFieldDef,
   type HistorySnapshot,
+  type IdeaKind,
+  type IdeaNoteData,
+  type IllustrationAssetData,
+  type IllustrationAssetStatus,
   type PlotCard,
   type PlotData,
+  type ReferenceImage,
   type SaveStatus,
   type ScenarioWorkspace,
   type SceneData,
@@ -20,8 +25,23 @@ import {
   type WorldSettingData,
 } from './types/scenario';
 import { INITIAL_WORKSPACE, createWorkspaceFromTemplate } from './data/initialProject';
+import {
+  MAX_ILLUSTRATION_IMAGES,
+  MAX_REFERENCE_IMAGES,
+  MAX_SCENE_IMAGES,
+  filterReferenceImagesForMode,
+} from './utils/imageUtils';
 import { exportScenarioBundle } from './utils/scenarioEngine';
-import { createEmptyMangaPage, serializeMangaMarkdown } from './utils/mangaEngine';
+import {
+  createEmptyMangaPage,
+  parseMangaMarkdown,
+  serializeMangaMarkdown,
+} from './utils/mangaEngine';
+import {
+  MANGA_NAME_CANVAS_HEIGHT,
+  MANGA_NAME_CANVAS_WIDTH,
+  upsertMangaNameForPage,
+} from './utils/mangaNameUtils';
 import {
   importFilesIntoWorkspace,
   type ImportEntityType,
@@ -37,11 +57,15 @@ import {
   AUTO_SNAPSHOT_INTERVAL_MS,
   HISTORY_DIR_NAME,
   getCharacterFilename,
+  getIdeaFilename,
+  getIllustrationFilename,
   getPlotFilename,
   getSceneFilename,
   getWorldFilename,
   normalizeWorkspace,
   sanitizeCharacterFolderName,
+  sanitizeIdeaFolderName,
+  sanitizeIllustrationFolderName,
   sanitizeSceneFolderName,
   sanitizeWorldFolderName,
   saveWorkspaceToBrowser,
@@ -57,9 +81,18 @@ import {
   SceneEditorPane,
   type SceneEditorHandle,
 } from './components/SceneEditorPane';
+import type { MangaNameRegisterPagePayload } from './components/MangaNameStudio';
 import { CharacterEditorPane } from './components/CharacterEditorPane';
 import { DeleteCharacterModal } from './components/DeleteCharacterModal';
 import { WorldEditorPane } from './components/WorldEditorPane';
+import {
+  IdeaEditorPane,
+  type IdeaPromotePayload,
+  type IdeaPromoteTarget,
+} from './components/IdeaEditorPane';
+import type { SendIdeaImageTarget } from './components/IdeaIllustrationPanel';
+import { IllustrationGalleryBoard } from './components/IllustrationGalleryBoard';
+import { IllustrationEditorPane } from './components/IllustrationEditorPane';
 import { PlotBoard, type MoveCardPosition } from './components/PlotBoard';
 import { NewPlotModal, type CreatePlotPayload } from './components/NewPlotModal';
 import {
@@ -70,6 +103,11 @@ import {
   type ProjectCreationSpec,
 } from './components/ProjectSwitchModal';
 import { MangaExportModal } from './components/MangaExportModal';
+import {
+  ImageAssetExportModal,
+  type ImageExportModalPreset,
+} from './components/ImageAssetExportModal';
+import { collectExportableImages } from './utils/imageExportEngine';
 import { RightInspectorPane } from './components/RightInspectorPane';
 import { OfflineIndicator } from './components/OfflineIndicator';
 
@@ -135,6 +173,15 @@ export default function App() {
     tab: 'csp' | 'script';
     scope: 'current' | 'all';
   }>({ isOpen: false, tab: 'csp', scope: 'current' });
+  const [imageExportModal, setImageExportModal] = useState<{
+    isOpen: boolean;
+    preset?: ImageExportModalPreset;
+  }>({ isOpen: false });
+  const [pendingNamePageJump, setPendingNamePageJump] = useState<{
+    sceneId: string;
+    pageIndex: number;
+    nonce: number;
+  } | null>(null);
   const [historySnapshots, setHistorySnapshots] = useState<HistorySnapshot[]>([]);
   const [isSavingSnapshot, setIsSavingSnapshot] = useState(false);
 
@@ -203,6 +250,8 @@ export default function App() {
       setSelectedItem({ type: 'plot', id: loaded.plots[0].plotId });
     } else if (loaded.characters.length > 0) {
       setSelectedItem({ type: 'character', id: loaded.characters[0].id });
+    } else if ((loaded.ideas ?? []).length > 0) {
+      setSelectedItem({ type: 'idea', id: loaded.ideas![0].id });
     } else {
       setSelectedItem({ type: 'scene', id: '' });
     }
@@ -517,6 +566,16 @@ export default function App() {
     if (selectedItem.type !== 'world') return null;
     return (workspace.worldSettings ?? []).find((w) => w.id === selectedItem.id) ?? null;
   }, [workspace.worldSettings, selectedItem]);
+
+  const activeIdea = useMemo(() => {
+    if (selectedItem.type !== 'idea') return null;
+    return (workspace.ideas ?? []).find((item) => item.id === selectedItem.id) ?? null;
+  }, [workspace.ideas, selectedItem]);
+
+  const activeIllustration = useMemo(() => {
+    if (selectedItem.type !== 'illustration') return null;
+    return (workspace.illustrations ?? []).find((item) => item.id === selectedItem.id) ?? null;
+  }, [workspace.illustrations, selectedItem]);
 
   const activePlot = useMemo(() => {
     if (selectedItem.type === 'plot') {
@@ -2596,6 +2655,1217 @@ export default function App() {
     []
   );
 
+  // Ideas CRUD, Folder, Drag-and-Drop & Promote-to-Main Handlers
+  const handleAddIdea = (folder?: string, kind: IdeaKind = 'note') => {
+    const cleanFolder = sanitizeIdeaFolderName(folder) || undefined;
+    const existing = workspace.ideas ?? [];
+    let num = existing.length + 1;
+    let id = `idea_${String(num).padStart(2, '0')}`;
+    const usedIds = new Set(existing.map((i) => i.id));
+    while (usedIds.has(id)) {
+      num += 1;
+      id = `idea_${String(num).padStart(2, '0')}`;
+    }
+
+    const siblings = new Set(
+      existing
+        .filter((i) => (i.folder ?? undefined) === cleanFolder)
+        .map((i) => getIdeaFilename(i).toLowerCase())
+    );
+    let filename = `${id}.md`;
+    let fnSuffix = 2;
+    while (siblings.has(filename.toLowerCase())) {
+      filename = `${id}_${fnSuffix}.md`;
+      fnSuffix += 1;
+    }
+
+    const newIdea: IdeaNoteData = {
+      id,
+      filename,
+      folder: cleanFolder,
+      title: kind === 'illustration' ? `新しいイラスト案 ${num}` : `新しいアイディア ${num}`,
+      kind,
+      status: 'spark',
+      tags: [],
+      body: '',
+      illustration:
+        kind === 'illustration'
+          ? {
+              purpose: 'illustration',
+              aspectRatio: '16:9',
+            }
+          : undefined,
+      updatedAt: new Date().toISOString(),
+    };
+
+    setWorkspace((prev) => {
+      const prevIdeas = prev.ideas ?? [];
+      const prevFolders = prev.project.ideaFolders ?? [];
+      const nextFolders =
+        cleanFolder && !prevFolders.includes(cleanFolder)
+          ? [...prevFolders, cleanFolder]
+          : prevFolders;
+      const nextIdeas = [...prevIdeas, newIdea];
+      return {
+        ...prev,
+        project: {
+          ...prev.project,
+          ideaFolders: nextFolders,
+          ideaOrder: nextIdeas.map((item) => item.id),
+        },
+        ideas: nextIdeas,
+      };
+    });
+
+    setSelectedItem({ type: 'idea', id });
+  };
+
+  const handleUpdateIdea = (updated: IdeaNoteData) => {
+    setWorkspace((prev) => ({
+      ...prev,
+      ideas: (prev.ideas ?? []).map((item) => (item.id === updated.id ? updated : item)),
+    }));
+  };
+
+  const handleSendIdeaImageToEntity = (
+    image: ReferenceImage,
+    target: SendIdeaImageTarget
+  ): { ok: boolean; message: string } => {
+    const cloned: ReferenceImage = {
+      ...image,
+      id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: new Date().toISOString(),
+    };
+
+    if (target.type === 'scene') {
+      const scene = workspace.scenes.find((s) => s.sceneId === target.id);
+      if (!scene) return { ok: false, message: '対象のシーンが見つかりません' };
+      const current = scene.images ?? [];
+      if (current.length >= MAX_SCENE_IMAGES) {
+        return {
+          ok: false,
+          message: `「${scene.title}」はすでに画像上限（${MAX_SCENE_IMAGES}枚）です`,
+        };
+      }
+      setWorkspace((prev) => ({
+        ...prev,
+        scenes: prev.scenes.map((s) =>
+          s.sceneId === target.id ? { ...s, images: [...(s.images ?? []), cloned] } : s
+        ),
+      }));
+      return { ok: true, message: `シーン「${scene.title}」に登録しました` };
+    }
+
+    if (target.type === 'character') {
+      const char = workspace.characters.find((c) => c.id === target.id);
+      if (!char) return { ok: false, message: '対象のキャラクターが見つかりません' };
+      const current = char.images ?? [];
+      if (current.length >= MAX_REFERENCE_IMAGES) {
+        return {
+          ok: false,
+          message: `「${char.common.name}」はすでに画像上限（${MAX_REFERENCE_IMAGES}枚）です`,
+        };
+      }
+      setWorkspace((prev) => ({
+        ...prev,
+        characters: prev.characters.map((c) =>
+          c.id === target.id ? { ...c, images: [...(c.images ?? []), cloned] } : c
+        ),
+      }));
+      return { ok: true, message: `キャラ「${char.common.name}」に登録しました` };
+    }
+
+    const world = (workspace.worldSettings ?? []).find((w) => w.id === target.id);
+    if (!world) return { ok: false, message: '対象の世界観設定が見つかりません' };
+    const current = world.images ?? [];
+    if (current.length >= MAX_REFERENCE_IMAGES) {
+      return {
+        ok: false,
+        message: `「${world.name}」はすでに画像上限（${MAX_REFERENCE_IMAGES}枚）です`,
+      };
+    }
+    setWorkspace((prev) => ({
+      ...prev,
+      worldSettings: (prev.worldSettings ?? []).map((w) =>
+        w.id === target.id ? { ...w, images: [...(w.images ?? []), cloned] } : w
+      ),
+    }));
+    return { ok: true, message: `世界観「${world.name}」に登録しました` };
+  };
+
+  const handleDeleteIdea = (ideaId: string) => {
+    const remaining = (workspace.ideas ?? []).filter((item) => item.id !== ideaId);
+    setWorkspace((prev) => {
+      const nextIdeas = (prev.ideas ?? []).filter((item) => item.id !== ideaId);
+      return {
+        ...prev,
+        ideas: nextIdeas,
+        project: {
+          ...prev.project,
+          ideaOrder: nextIdeas.map((item) => item.id),
+        },
+      };
+    });
+
+    if (selectedItem.type === 'idea' && selectedItem.id === ideaId) {
+      if (remaining.length > 0) {
+        setSelectedItem({ type: 'idea', id: remaining[0].id });
+      } else if (workspace.scenes.length > 0) {
+        setSelectedItem({ type: 'scene', id: workspace.scenes[0].sceneId });
+      } else if (workspace.characters.length > 0) {
+        setSelectedItem({ type: 'character', id: workspace.characters[0].id });
+      } else if (workspace.plots.length > 0) {
+        setSelectedItem({ type: 'plot', id: workspace.plots[0].plotId });
+      }
+    }
+  };
+
+  const handleCreateIdeaFolder = (rawName: string): { ok: boolean; error?: string } => {
+    const clean = sanitizeIdeaFolderName(rawName);
+    if (!clean) {
+      return { ok: false, error: '有効なフォルダ名を入力してください。' };
+    }
+    const existing = workspace.project.ideaFolders ?? [];
+    if (existing.some((f) => f.toLowerCase() === clean.toLowerCase())) {
+      return { ok: false, error: '同名のフォルダが既に存在します。' };
+    }
+    setWorkspace((prev) => ({
+      ...prev,
+      project: {
+        ...prev.project,
+        ideaFolders: [...(prev.project.ideaFolders ?? []), clean],
+      },
+    }));
+    return { ok: true };
+  };
+
+  const handleRenameIdeaFolder = (
+    oldName: string,
+    rawNewName: string
+  ): { ok: boolean; error?: string } => {
+    const clean = sanitizeIdeaFolderName(rawNewName);
+    if (!clean) {
+      return { ok: false, error: '有効なフォルダ名を入力してください。' };
+    }
+    if (clean === oldName) return { ok: true };
+    const existing = workspace.project.ideaFolders ?? [];
+    if (existing.some((f) => f !== oldName && f.toLowerCase() === clean.toLowerCase())) {
+      return { ok: false, error: '同名のフォルダが既に存在します。' };
+    }
+    setWorkspace((prev) => ({
+      ...prev,
+      project: {
+        ...prev.project,
+        ideaFolders: (prev.project.ideaFolders ?? []).map((f) => (f === oldName ? clean : f)),
+      },
+      ideas: (prev.ideas ?? []).map((item) =>
+        item.folder === oldName ? { ...item, folder: clean } : item
+      ),
+    }));
+    return { ok: true };
+  };
+
+  const handleDeleteIdeaFolder = (folderName: string) => {
+    setWorkspace((prev) => {
+      const prevIdeas = prev.ideas ?? [];
+      const rootFiles = new Set(
+        prevIdeas.filter((i) => !i.folder).map((i) => getIdeaFilename(i).toLowerCase())
+      );
+
+      const updatedIdeas = prevIdeas.map((item) => {
+        if (item.folder !== folderName) return item;
+        let nextFilename = getIdeaFilename(item);
+        if (rootFiles.has(nextFilename.toLowerCase())) {
+          const base = nextFilename.replace(/\.md$/i, '');
+          let n = 2;
+          while (rootFiles.has(`${base}_${n}.md`.toLowerCase())) n++;
+          nextFilename = `${base}_${n}.md`;
+        }
+        rootFiles.add(nextFilename.toLowerCase());
+        return { ...item, folder: undefined, filename: nextFilename };
+      });
+
+      return {
+        ...prev,
+        project: {
+          ...prev.project,
+          ideaFolders: (prev.project.ideaFolders ?? []).filter((f) => f !== folderName),
+        },
+        ideas: updatedIdeas,
+      };
+    });
+  };
+
+  const handleMoveIdeaToFolder = (ideaId: string, folder?: string) => {
+    const cleanFolder = sanitizeIdeaFolderName(folder) || undefined;
+    setWorkspace((prev) => {
+      const prevIdeas = prev.ideas ?? [];
+      const target = prevIdeas.find((i) => i.id === ideaId);
+      if (!target) return prev;
+      if ((target.folder ?? undefined) === cleanFolder) return prev;
+
+      const siblings = new Set(
+        prevIdeas
+          .filter((i) => i.id !== ideaId && (i.folder ?? undefined) === cleanFolder)
+          .map((i) => getIdeaFilename(i).toLowerCase())
+      );
+      let nextFilename = getIdeaFilename(target);
+      if (siblings.has(nextFilename.toLowerCase())) {
+        const base = nextFilename.replace(/\.md$/i, '');
+        let n = 2;
+        while (siblings.has(`${base}_${n}.md`.toLowerCase())) n++;
+        nextFilename = `${base}_${n}.md`;
+      }
+
+      const prevFolders = prev.project.ideaFolders ?? [];
+      const nextFolders =
+        cleanFolder && !prevFolders.includes(cleanFolder)
+          ? [...prevFolders, cleanFolder]
+          : prevFolders;
+
+      return {
+        ...prev,
+        project: {
+          ...prev.project,
+          ideaFolders: nextFolders,
+        },
+        ideas: prevIdeas.map((i) =>
+          i.id === ideaId ? { ...i, folder: cleanFolder, filename: nextFilename } : i
+        ),
+      };
+    });
+  };
+
+  const handleReorderIdea = useCallback(
+    (sourceIdeaId: string, targetIdeaId: string, side: 'before' | 'after') => {
+      if (sourceIdeaId === targetIdeaId) return;
+      setWorkspace((prev) => {
+        const list = prev.ideas ?? [];
+        const fromIndex = list.findIndex((i) => i.id === sourceIdeaId);
+        const hoverIndex = list.findIndex((i) => i.id === targetIdeaId);
+        if (fromIndex === -1 || hoverIndex === -1) return prev;
+
+        const sourceItem = list[fromIndex];
+        const targetItem = list[hoverIndex];
+        const sourceFolder = sourceItem.folder ?? undefined;
+        const targetFolder = targetItem.folder ?? undefined;
+
+        const rawTarget = side === 'before' ? hoverIndex : hoverIndex + 1;
+        const insertAt = Math.max(
+          0,
+          Math.min(list.length - 1, fromIndex < rawTarget ? rawTarget - 1 : rawTarget)
+        );
+        if (insertAt === fromIndex && sourceFolder === targetFolder) return prev;
+
+        let nextFilename = getIdeaFilename(sourceItem);
+        if (sourceFolder !== targetFolder) {
+          const siblings = new Set(
+            list
+              .filter((i) => i.id !== sourceIdeaId && (i.folder ?? undefined) === targetFolder)
+              .map((i) => getIdeaFilename(i).toLowerCase())
+          );
+          if (siblings.has(nextFilename.toLowerCase())) {
+            const base = nextFilename.replace(/\.md$/i, '');
+            let n = 2;
+            while (siblings.has(`${base}_${n}.md`.toLowerCase())) n++;
+            nextFilename = `${base}_${n}.md`;
+          }
+        }
+
+        const nextList = [...list];
+        const [moved] = nextList.splice(fromIndex, 1);
+        nextList.splice(insertAt, 0, {
+          ...moved,
+          folder: targetFolder,
+          filename: nextFilename,
+        });
+
+        return {
+          ...prev,
+          ideas: nextList,
+          project: {
+            ...prev.project,
+            ideaOrder: nextList.map((i) => i.id),
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const handleReorderIdeaFolder = useCallback(
+    (sourceFolder: string, targetFolder: string, side: 'before' | 'after') => {
+      if (sourceFolder === targetFolder) return;
+      setWorkspace((prev) => {
+        const folders = prev.project.ideaFolders ?? [];
+        const fromIndex = folders.indexOf(sourceFolder);
+        const hoverIndex = folders.indexOf(targetFolder);
+        if (fromIndex === -1 || hoverIndex === -1) return prev;
+
+        const rawTarget = side === 'before' ? hoverIndex : hoverIndex + 1;
+        const insertAt = Math.max(
+          0,
+          Math.min(folders.length - 1, fromIndex < rawTarget ? rawTarget - 1 : rawTarget)
+        );
+        if (insertAt === fromIndex) return prev;
+
+        const nextFolders = [...folders];
+        const [moved] = nextFolders.splice(fromIndex, 1);
+        nextFolders.splice(insertAt, 0, moved);
+
+        return {
+          ...prev,
+          project: {
+            ...prev.project,
+            ideaFolders: nextFolders,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  // Illustrations CRUD, Folder & Drag-and-Drop Handlers (配置案A / 管理案③ / 保存案A)
+  const handleAddIllustration = (folder?: string) => {
+    const cleanFolder = sanitizeIllustrationFolderName(folder) || undefined;
+    const existing = workspace.illustrations ?? [];
+    let num = existing.length + 1;
+    let id = `illust_${String(num).padStart(2, '0')}`;
+    const usedIds = new Set(existing.map((i) => i.id));
+    while (usedIds.has(id)) {
+      num += 1;
+      id = `illust_${String(num).padStart(2, '0')}`;
+    }
+
+    const siblings = new Set(
+      existing
+        .filter((i) => (i.folder ?? undefined) === cleanFolder)
+        .map((i) => getIllustrationFilename(i).toLowerCase())
+    );
+    let filename = `${id}.json`;
+    let suffix = 2;
+    while (siblings.has(filename.toLowerCase())) {
+      filename = `${id}_${suffix++}.json`;
+    }
+
+    const nowIso = new Date().toISOString();
+    const newItem: IllustrationAssetData = {
+      id,
+      filename,
+      folder: cleanFolder,
+      title: `新しいイラスト ${num}`,
+      status: 'todo',
+      visibility: activeMode === 'adult' ? 'adult_only' : 'common',
+      purpose: 'illustration',
+      aspectRatio: '16:9',
+      sizeMemo: '',
+      assignee: '',
+      dueDate: '',
+      sourceFileMemo: '',
+      tags: [],
+      characterIds: [],
+      worldIds: [],
+      sceneIds: [],
+      composition: '',
+      lighting: '',
+      mood: '',
+      colorPalette: [],
+      summary: '',
+      progressMemo:
+        '- [ ] 構図・アタリ確認\n- [ ] ラフ提出・調整\n- [ ] 線画・着彩\n- [ ] 仕上げ・書き出し',
+      images: [],
+      updatedAt: nowIso,
+    };
+
+    setWorkspace((prev) => {
+      const nextList = [...(prev.illustrations ?? []), newItem];
+      const prevFolders = prev.project.illustrationFolders ?? [];
+      const nextFolders =
+        cleanFolder && !prevFolders.includes(cleanFolder)
+          ? [...prevFolders, cleanFolder]
+          : prevFolders;
+      return {
+        ...prev,
+        illustrations: nextList,
+        project: {
+          ...prev.project,
+          illustrationFolders: nextFolders,
+          illustrationOrder: nextList.map((i) => i.id),
+        },
+      };
+    });
+    setSelectedItem({ type: 'illustration', id });
+  };
+
+  const handleUpdateIllustration = (updated: IllustrationAssetData) => {
+    setWorkspace((prev) => ({
+      ...prev,
+      illustrations: (prev.illustrations ?? []).map((item) =>
+        item.id === updated.id ? { ...updated, updatedAt: new Date().toISOString() } : item
+      ),
+    }));
+  };
+
+  const handleQuickIllustrationStatusChange = (id: string, status: IllustrationAssetStatus) => {
+    setWorkspace((prev) => ({
+      ...prev,
+      illustrations: (prev.illustrations ?? []).map((item) =>
+        item.id === id ? { ...item, status, updatedAt: new Date().toISOString() } : item
+      ),
+    }));
+  };
+
+  const handleDeleteIllustration = (illustrationId: string) => {
+    setWorkspace((prev) => {
+      const remaining = (prev.illustrations ?? []).filter((item) => item.id !== illustrationId);
+      if (selectedItem.type === 'illustration' && selectedItem.id === illustrationId) {
+        if (remaining.length > 0) {
+          setSelectedItem({ type: 'illustration-board' });
+        } else if (prev.scenes[0]) {
+          setSelectedItem({ type: 'scene', id: prev.scenes[0].sceneId });
+        } else {
+          setSelectedItem({ type: 'illustration-board' });
+        }
+      }
+      return {
+        ...prev,
+        illustrations: remaining,
+        project: {
+          ...prev.project,
+          illustrationOrder: remaining.map((item) => item.id),
+        },
+      };
+    });
+  };
+
+  const handleCreateIllustrationFolder = (
+    rawName: string
+  ): { ok: boolean; error?: string } => {
+    const clean = sanitizeIllustrationFolderName(rawName);
+    if (!clean) {
+      return { ok: false, error: '有効なフォルダ名を入力してください。' };
+    }
+    const existing = workspace.project.illustrationFolders ?? [];
+    if (existing.some((f) => f.toLowerCase() === clean.toLowerCase())) {
+      return { ok: false, error: '同名のフォルダが既に存在します。' };
+    }
+    setWorkspace((prev) => ({
+      ...prev,
+      project: {
+        ...prev.project,
+        illustrationFolders: [...(prev.project.illustrationFolders ?? []), clean],
+      },
+    }));
+    return { ok: true };
+  };
+
+  const handleRenameIllustrationFolder = (
+    oldName: string,
+    rawNewName: string
+  ): { ok: boolean; error?: string } => {
+    const clean = sanitizeIllustrationFolderName(rawNewName);
+    if (!clean) {
+      return { ok: false, error: '有効なフォルダ名を入力してください。' };
+    }
+    if (clean === oldName) return { ok: true };
+    const existing = workspace.project.illustrationFolders ?? [];
+    if (existing.some((f) => f !== oldName && f.toLowerCase() === clean.toLowerCase())) {
+      return { ok: false, error: '同名のフォルダが既に存在します。' };
+    }
+    setWorkspace((prev) => ({
+      ...prev,
+      project: {
+        ...prev.project,
+        illustrationFolders: (prev.project.illustrationFolders ?? []).map((f) =>
+          f === oldName ? clean : f
+        ),
+      },
+      illustrations: (prev.illustrations ?? []).map((item) =>
+        item.folder === oldName ? { ...item, folder: clean } : item
+      ),
+    }));
+    return { ok: true };
+  };
+
+  const handleDeleteIllustrationFolder = (folderName: string) => {
+    setWorkspace((prev) => {
+      const prevItems = prev.illustrations ?? [];
+      const rootFiles = new Set(
+        prevItems.filter((i) => !i.folder).map((i) => getIllustrationFilename(i).toLowerCase())
+      );
+
+      const updatedItems = prevItems.map((item) => {
+        if (item.folder !== folderName) return item;
+        let nextFilename = getIllustrationFilename(item);
+        if (rootFiles.has(nextFilename.toLowerCase())) {
+          const base = nextFilename.replace(/\.json$/i, '');
+          let n = 2;
+          while (rootFiles.has(`${base}_${n}.json`.toLowerCase())) n++;
+          nextFilename = `${base}_${n}.json`;
+        }
+        rootFiles.add(nextFilename.toLowerCase());
+        return { ...item, folder: undefined, filename: nextFilename };
+      });
+
+      return {
+        ...prev,
+        project: {
+          ...prev.project,
+          illustrationFolders: (prev.project.illustrationFolders ?? []).filter(
+            (f) => f !== folderName
+          ),
+        },
+        illustrations: updatedItems,
+      };
+    });
+  };
+
+  const handleMoveIllustrationToFolder = (illustrationId: string, folder?: string) => {
+    const cleanFolder = sanitizeIllustrationFolderName(folder) || undefined;
+    setWorkspace((prev) => {
+      const prevItems = prev.illustrations ?? [];
+      const target = prevItems.find((i) => i.id === illustrationId);
+      if (!target) return prev;
+      if ((target.folder ?? undefined) === cleanFolder) return prev;
+
+      const siblings = new Set(
+        prevItems
+          .filter((i) => i.id !== illustrationId && (i.folder ?? undefined) === cleanFolder)
+          .map((i) => getIllustrationFilename(i).toLowerCase())
+      );
+      let nextFilename = getIllustrationFilename(target);
+      if (siblings.has(nextFilename.toLowerCase())) {
+        const base = nextFilename.replace(/\.json$/i, '');
+        let n = 2;
+        while (siblings.has(`${base}_${n}.json`.toLowerCase())) n++;
+        nextFilename = `${base}_${n}.json`;
+      }
+
+      const prevFolders = prev.project.illustrationFolders ?? [];
+      const nextFolders =
+        cleanFolder && !prevFolders.includes(cleanFolder)
+          ? [...prevFolders, cleanFolder]
+          : prevFolders;
+
+      return {
+        ...prev,
+        project: {
+          ...prev.project,
+          illustrationFolders: nextFolders,
+        },
+        illustrations: prevItems.map((i) =>
+          i.id === illustrationId ? { ...i, folder: cleanFolder, filename: nextFilename } : i
+        ),
+      };
+    });
+  };
+
+  const handleReorderIllustration = useCallback(
+    (sourceId: string, targetId: string, side: 'before' | 'after') => {
+      if (sourceId === targetId) return;
+      setWorkspace((prev) => {
+        const list = prev.illustrations ?? [];
+        const fromIndex = list.findIndex((i) => i.id === sourceId);
+        const hoverIndex = list.findIndex((i) => i.id === targetId);
+        if (fromIndex === -1 || hoverIndex === -1) return prev;
+
+        const sourceItem = list[fromIndex];
+        const targetItem = list[hoverIndex];
+        const sourceFolder = sourceItem.folder ?? undefined;
+        const targetFolder = targetItem.folder ?? undefined;
+
+        const rawTarget = side === 'before' ? hoverIndex : hoverIndex + 1;
+        const insertAt = Math.max(
+          0,
+          Math.min(list.length - 1, fromIndex < rawTarget ? rawTarget - 1 : rawTarget)
+        );
+        if (insertAt === fromIndex && sourceFolder === targetFolder) return prev;
+
+        let nextFilename = getIllustrationFilename(sourceItem);
+        if (sourceFolder !== targetFolder) {
+          const siblings = new Set(
+            list
+              .filter((i) => i.id !== sourceId && (i.folder ?? undefined) === targetFolder)
+              .map((i) => getIllustrationFilename(i).toLowerCase())
+          );
+          if (siblings.has(nextFilename.toLowerCase())) {
+            const base = nextFilename.replace(/\.json$/i, '');
+            let n = 2;
+            while (siblings.has(`${base}_${n}.json`.toLowerCase())) n++;
+            nextFilename = `${base}_${n}.json`;
+          }
+        }
+
+        const nextList = [...list];
+        const [moved] = nextList.splice(fromIndex, 1);
+        nextList.splice(insertAt, 0, {
+          ...moved,
+          folder: targetFolder,
+          filename: nextFilename,
+        });
+
+        return {
+          ...prev,
+          illustrations: nextList,
+          project: {
+            ...prev.project,
+            illustrationOrder: nextList.map((i) => i.id),
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const handleReorderIllustrationFolder = useCallback(
+    (sourceFolder: string, targetFolder: string, side: 'before' | 'after') => {
+      if (sourceFolder === targetFolder) return;
+      setWorkspace((prev) => {
+        const folders = prev.project.illustrationFolders ?? [];
+        const fromIndex = folders.indexOf(sourceFolder);
+        const hoverIndex = folders.indexOf(targetFolder);
+        if (fromIndex === -1 || hoverIndex === -1) return prev;
+
+        const rawTarget = side === 'before' ? hoverIndex : hoverIndex + 1;
+        const insertAt = Math.max(
+          0,
+          Math.min(folders.length - 1, fromIndex < rawTarget ? rawTarget - 1 : rawTarget)
+        );
+        if (insertAt === fromIndex) return prev;
+
+        const nextFolders = [...folders];
+        const [moved] = nextFolders.splice(fromIndex, 1);
+        nextFolders.splice(insertAt, 0, moved);
+
+        return {
+          ...prev,
+          project: {
+            ...prev.project,
+            illustrationFolders: nextFolders,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  // 保存案A: Register / update Manga Name pages as IllustrationAssetData in illustrations/
+  const handleRegisterMangaNamesToIllustrations = useCallback(
+    (
+      scene: SceneData,
+      payloads: MangaNameRegisterPagePayload[]
+    ): { createdCount: number; updatedCount: number; firstIllustrationId?: string } => {
+      if (payloads.length === 0) return { createdCount: 0, updatedCount: 0 };
+
+      const currentWs = latestWorkspaceRef.current;
+      const existingList = [...(currentWs.illustrations ?? [])];
+      const usedIds = new Set(existingList.map((i) => i.id));
+      const targetFolder =
+        sanitizeIllustrationFolderName(`ネーム_${scene.title || scene.sceneId}`) || undefined;
+      const folderFiles = new Set(
+        existingList
+          .filter((i) => (i.folder ?? undefined) === targetFolder)
+          .map((i) => getIllustrationFilename(i).toLowerCase())
+      );
+
+      let nextNum = existingList.length + 1;
+      let createdCount = 0;
+      let updatedCount = 0;
+      let firstIllustrationId: string | undefined;
+      const nowIso = new Date().toISOString();
+      const linkedByPageIndex = new Map<number, string>();
+
+      for (const item of payloads) {
+        const pLabel = `P${String(item.pageNumber).padStart(2, '0')}`;
+        const existingIdx = item.existingIllustrationId
+          ? existingList.findIndex((it) => it.id === item.existingIllustrationId)
+          : -1;
+
+        const imgId = `img_name_${Date.now().toString(36)}_${item.pageIndex}_${Math.random()
+          .toString(36)
+          .slice(2, 5)}`;
+        const nameImage: ReferenceImage = {
+          id: imgId,
+          label: `${pLabel} ネーム`,
+          visibility: scene.visibility === 'adult_only' ? 'adult_only' : 'common',
+          dataUrl: item.dataUrl,
+          width: MANGA_NAME_CANVAS_WIDTH,
+          height: MANGA_NAME_CANVAS_HEIGHT,
+          createdAt: nowIso,
+        };
+
+        if (existingIdx >= 0) {
+          const prevItem = existingList[existingIdx];
+          const prevImages = (prevItem.images ?? []).filter(
+            (im) => im.label !== `${pLabel} ネーム`
+          );
+          const nextImages = [nameImage, ...prevImages].slice(0, MAX_ILLUSTRATION_IMAGES);
+          const prevSceneIds = prevItem.sceneIds ?? [];
+          const nextSceneIds = prevSceneIds.includes(scene.sceneId)
+            ? prevSceneIds
+            : [...prevSceneIds, scene.sceneId];
+          existingList[existingIdx] = {
+            ...prevItem,
+            summary: item.summary,
+            sceneIds: nextSceneIds,
+            images: nextImages,
+            mainImageId: nameImage.id,
+            updatedAt: nowIso,
+          };
+          updatedCount += 1;
+          linkedByPageIndex.set(item.pageIndex, prevItem.id);
+          if (!firstIllustrationId) firstIllustrationId = prevItem.id;
+        } else {
+          let id = `illust_${String(nextNum).padStart(2, '0')}`;
+          while (usedIds.has(id)) {
+            nextNum += 1;
+            id = `illust_${String(nextNum).padStart(2, '0')}`;
+          }
+          usedIds.add(id);
+          nextNum += 1;
+
+          let filename = `${id}.json`;
+          let suffix = 2;
+          while (folderFiles.has(filename.toLowerCase())) {
+            filename = `${id}_${suffix++}.json`;
+          }
+          folderFiles.add(filename.toLowerCase());
+
+          const created: IllustrationAssetData = {
+            id,
+            filename,
+            folder: targetFolder,
+            title: `${scene.title || 'マンガ'} ${pLabel}`,
+            status: 'rough',
+            visibility: scene.visibility === 'adult_only' ? 'adult_only' : 'common',
+            purpose: 'manga_name',
+            aspectRatio: 'b5_portrait',
+            sizeMemo: 'B5原稿（ネーム登録）',
+            assignee: '',
+            dueDate: '',
+            sourceFileMemo: '',
+            tags: ['ネーム', pLabel],
+            characterIds: [...scene.characters],
+            worldIds: [],
+            sceneIds: [scene.sceneId],
+            composition: '',
+            lighting: '',
+            mood: '',
+            colorPalette: [],
+            summary: item.summary,
+            progressMemo:
+              '- [ ] ネーム確認・調整\n- [ ] 下描き・ペン入れ\n- [ ] トーン・背景仕上げ\n- [ ] 写植・最終確認',
+            images: [nameImage],
+            mainImageId: nameImage.id,
+            updatedAt: nowIso,
+          };
+          existingList.push(created);
+          createdCount += 1;
+          linkedByPageIndex.set(item.pageIndex, id);
+          if (!firstIllustrationId) firstIllustrationId = id;
+        }
+      }
+
+      setWorkspace((prev) => {
+        const prevFolders = prev.project.illustrationFolders ?? [];
+        const nextFolders =
+          targetFolder && !prevFolders.includes(targetFolder)
+            ? [...prevFolders, targetFolder]
+            : prevFolders;
+
+        const nextScenes = prev.scenes.map((s) => {
+          if (s.sceneId !== scene.sceneId) return s;
+          let nextNamePages = s.mangaNamePages;
+          linkedByPageIndex.forEach((illustId, pIdx) => {
+            const existingAsset = (nextNamePages ?? []).find((p) => p.pageIndex === pIdx);
+            nextNamePages = upsertMangaNameForPage(nextNamePages, {
+              pageIndex: pIdx,
+              dataUrl: existingAsset?.dataUrl ?? '',
+              width: existingAsset?.width ?? MANGA_NAME_CANVAS_WIDTH,
+              height: existingAsset?.height ?? MANGA_NAME_CANVAS_HEIGHT,
+              guideTemplate: existingAsset?.guideTemplate,
+              bubbles: existingAsset?.bubbles,
+              linkedIllustrationId: illustId,
+            });
+          });
+          return { ...s, mangaNamePages: nextNamePages };
+        });
+
+        return {
+          ...prev,
+          scenes: nextScenes,
+          illustrations: existingList,
+          project: {
+            ...prev.project,
+            illustrationFolders: nextFolders,
+            illustrationOrder: existingList.map((i) => i.id),
+          },
+        };
+      });
+
+      return { createdCount, updatedCount, firstIllustrationId };
+    },
+    []
+  );
+
+  // Option 1: Promote Idea (selection or full note) to Illustration / Plot Card / Scene / World / Character / Manga Page
+  const handlePromoteIdea = (
+    target: IdeaPromoteTarget,
+    payload: IdeaPromotePayload
+  ) => {
+    const cleanTitle = payload.title.trim() || 'アイディアから作成';
+    const cleanContent = payload.content.trim();
+
+    if (target === 'manga-page' && payload.mangaSceneId) {
+      const targetScene = workspace.scenes.find((s) => s.sceneId === payload.mangaSceneId);
+      if (!targetScene) return;
+
+      const parsedPages = parseMangaMarkdown(targetScene.body);
+      const isNewPage = (payload.mangaPageIndex ?? 0) < 0;
+      const targetPageIndex = isNewPage
+        ? parsedPages.length
+        : Math.max(0, Math.min(payload.mangaPageIndex ?? 0, Math.max(0, parsedPages.length - 1)));
+
+      const nextPages = isNewPage
+        ? [...parsedPages, createEmptyMangaPage(3)]
+        : parsedPages.map((p) => ({
+            ...p,
+            panels: p.panels.map((pn) => ({ ...pn })),
+          }));
+
+      const pageToUpdate = nextPages[targetPageIndex];
+      if (pageToUpdate && cleanContent) {
+        if (!pageToUpdate.note.trim()) {
+          pageToUpdate.note = cleanTitle;
+        }
+        if (pageToUpdate.panels[0]) {
+          const prevVisual = pageToUpdate.panels[0].visual.trim();
+          pageToUpdate.panels[0] = {
+            ...pageToUpdate.panels[0],
+            visual: prevVisual ? `${prevVisual}\n${cleanContent}` : cleanContent,
+          };
+        }
+      }
+
+      const visibleIdeaImages = activeIdea
+        ? filterReferenceImagesForMode(activeIdea.images, activeMode)
+        : [];
+      const firstIdeaImage = visibleIdeaImages[0];
+      let nextNamePages = targetScene.mangaNamePages;
+      if (firstIdeaImage) {
+        const existingName = (nextNamePages ?? []).find((p) => p.pageIndex === targetPageIndex);
+        nextNamePages = upsertMangaNameForPage(nextNamePages, {
+          pageIndex: targetPageIndex,
+          dataUrl: firstIdeaImage.dataUrl,
+          width: firstIdeaImage.width ?? MANGA_NAME_CANVAS_WIDTH,
+          height: firstIdeaImage.height ?? MANGA_NAME_CANVAS_HEIGHT,
+          guideTemplate: existingName?.guideTemplate ?? 'grid_5',
+          bubbles: existingName?.bubbles,
+          linkedIllustrationId: existingName?.linkedIllustrationId,
+        });
+      }
+
+      const updatedScene: SceneData = {
+        ...targetScene,
+        body: serializeMangaMarkdown(nextPages),
+        mangaNamePages: nextNamePages,
+      };
+
+      setWorkspace((prev) => ({
+        ...prev,
+        scenes: prev.scenes.map((s) => (s.sceneId === targetScene.sceneId ? updatedScene : s)),
+      }));
+      setSelectedItem({ type: 'scene', id: targetScene.sceneId });
+      setPendingNamePageJump({
+        sceneId: targetScene.sceneId,
+        pageIndex: targetPageIndex,
+        nonce: Date.now(),
+      });
+      const targetPageNum = (targetScene.mangaStartPage ?? 1) + targetPageIndex;
+      setNoticeBanner(
+        `「${targetScene.title}」P${targetPageNum} のネームへアイディアを反映しました${
+          firstIdeaImage ? '（ラフ画像も反映）' : ''
+        }。`
+      );
+      return;
+    }
+
+    if (target === 'illustration') {
+      const existing = workspace.illustrations ?? [];
+      let num = existing.length + 1;
+      let id = `illust_${String(num).padStart(2, '0')}`;
+      const usedIds = new Set(existing.map((i) => i.id));
+      while (usedIds.has(id)) {
+        num += 1;
+        id = `illust_${String(num).padStart(2, '0')}`;
+      }
+      const rootFiles = new Set(
+        existing.filter((i) => !i.folder).map((i) => getIllustrationFilename(i).toLowerCase())
+      );
+      let filename = `${id}.json`;
+      let suffix = 2;
+      while (rootFiles.has(filename.toLowerCase())) {
+        filename = `${id}_${suffix++}.json`;
+      }
+
+      const spec = activeIdea?.illustration;
+      const clonedImages: ReferenceImage[] = (activeIdea?.images ?? [])
+        .slice(0, MAX_ILLUSTRATION_IMAGES)
+        .map((img, idx) => ({
+          ...img,
+          id: `img_${Date.now().toString(36)}_${idx}`,
+        }));
+
+      const nowIso = new Date().toISOString();
+      const newIllustration: IllustrationAssetData = {
+        id,
+        filename,
+        title: cleanTitle,
+        status: clonedImages.length > 0 ? 'rough' : 'todo',
+        visibility: activeMode === 'adult' ? 'adult_only' : 'common',
+        purpose: spec?.purpose ?? 'illustration',
+        aspectRatio: spec?.aspectRatio ?? '16:9',
+        sizeMemo: spec?.sizeMemo ?? '',
+        assignee: '',
+        dueDate: '',
+        sourceFileMemo: '',
+        tags: [...(activeIdea?.tags ?? [])],
+        characterIds: [...(spec?.characterIds ?? [])],
+        worldIds: [...(spec?.worldIds ?? [])],
+        sceneIds: [],
+        composition: spec?.composition ?? '',
+        lighting: spec?.lighting ?? '',
+        mood: spec?.mood ?? '',
+        colorPalette: (spec?.colorPalette ?? []).map((c) => ({ ...c })),
+        summary: cleanContent,
+        progressMemo:
+          '- [ ] 構図・アタリ確認\n- [ ] ラフ提出・調整\n- [ ] 線画・着彩\n- [ ] 仕上げ・書き出し',
+        images: clonedImages,
+        mainImageId: clonedImages[0]?.id,
+        sourceIdeaId: activeIdea?.id,
+        updatedAt: nowIso,
+      };
+
+      setWorkspace((prev) => {
+        const nextList = [...(prev.illustrations ?? []), newIllustration];
+        return {
+          ...prev,
+          illustrations: nextList,
+          project: {
+            ...prev.project,
+            illustrationOrder: nextList.map((i) => i.id),
+          },
+        };
+      });
+      setSelectedItem({ type: 'illustration', id });
+      setNoticeBanner(`「${cleanTitle}」をイラスト管理へ登録しました。`);
+      return;
+    }
+
+    if (target === 'plot-card') {
+      const targetPlot = workspace.plots[0];
+      if (targetPlot) {
+        const usedCardIds = new Set(targetPlot.cards.map((c) => c.cardId));
+        let cardId = `card_${Date.now().toString(36)}`;
+        let n = 2;
+        while (usedCardIds.has(cardId)) {
+          cardId = `card_${Date.now().toString(36)}_${n++}`;
+        }
+        const newCard: PlotCard = {
+          cardId,
+          order: targetPlot.cards.length + 1,
+          visibility: 'common',
+          title: cleanTitle,
+          memo: cleanContent,
+          linkedSceneId: '',
+          status: 'todo',
+          characters: [],
+        };
+        setWorkspace((prev) => ({
+          ...prev,
+          plots: prev.plots.map((p) =>
+            p.plotId === targetPlot.plotId ? { ...p, cards: [...p.cards, newCard] } : p
+          ),
+        }));
+        setSelectedItem({ type: 'plot', id: targetPlot.plotId });
+        return;
+      }
+
+      // If no plot exists yet, create one with the promoted card
+      const plotId = 'plot_01';
+      const newPlot: PlotData = {
+        plotId,
+        filename: `${plotId}.json`,
+        scope: 'chapter',
+        title: 'プロット 1',
+        cards: [
+          {
+            cardId: 'card_01',
+            order: 1,
+            visibility: 'common',
+            title: cleanTitle,
+            memo: cleanContent,
+            linkedSceneId: '',
+            status: 'todo',
+            characters: [],
+          },
+        ],
+      };
+      setWorkspace((prev) => ({
+        ...prev,
+        plots: [...prev.plots, newPlot],
+        project: {
+          ...prev.project,
+          plotOrder: [...prev.plots.map((p) => p.plotId), plotId],
+        },
+      }));
+      setSelectedItem({ type: 'plot', id: plotId });
+      return;
+    }
+
+    if (target === 'scene') {
+      let num = workspace.scenes.length + 1;
+      let sceneId = `scene_${String(num).padStart(2, '0')}`;
+      const usedIds = new Set(workspace.scenes.map((s) => s.sceneId));
+      while (usedIds.has(sceneId)) {
+        num += 1;
+        sceneId = `scene_${String(num).padStart(2, '0')}`;
+      }
+      const isMangaDefault = workspace.project.defaultSceneFormat === 'manga';
+      const newScene: SceneData = {
+        sceneId,
+        filename: `${sceneId}.md`,
+        title: cleanTitle,
+        visibility: 'common',
+        format: isMangaDefault ? 'manga' : 'prose',
+        characters: [],
+        body: isMangaDefault
+          ? cleanContent || serializeMangaMarkdown([createEmptyMangaPage(1)])
+          : cleanContent,
+      };
+      setWorkspace((prev) => {
+        const nextScenes = [...prev.scenes, newScene];
+        return {
+          ...prev,
+          scenes: nextScenes,
+          project: {
+            ...prev.project,
+            sceneOrder: nextScenes.map((s) => s.sceneId),
+            chapters: prev.project.chapters.map((ch, idx) =>
+              idx === 0 ? { ...ch, sceneIds: [...ch.sceneIds, sceneId] } : ch
+            ),
+          },
+        };
+      });
+      setSelectedItem({ type: 'scene', id: sceneId });
+      return;
+    }
+
+    if (target === 'world') {
+      const existing = workspace.worldSettings ?? [];
+      let num = existing.length + 1;
+      let id = `world_${num}`;
+      const usedIds = new Set(existing.map((w) => w.id));
+      while (usedIds.has(id)) {
+        num += 1;
+        id = `world_${num}`;
+      }
+      const firstLine =
+        cleanContent
+          .split(/\r?\n/)
+          .map((l) => l.replace(/^#+\s*/, '').replace(/^[-*]\s*(\[[ xX]\]\s*)?/, '').trim())
+          .find(Boolean) ?? '';
+      const newWorld: WorldSettingData = {
+        id,
+        filename: `${id}.json`,
+        name: cleanTitle,
+        ruby: '',
+        summary: firstLine.slice(0, 120),
+        details: cleanContent,
+        customFields: [],
+        enableAdultNote: false,
+        adultNote: '',
+        relatedCharacterIds: [],
+      };
+      setWorkspace((prev) => {
+        const nextWorld = [...(prev.worldSettings ?? []), newWorld];
+        return {
+          ...prev,
+          worldSettings: nextWorld,
+          project: {
+            ...prev.project,
+            worldOrder: nextWorld.map((w) => w.id),
+          },
+        };
+      });
+      setSelectedItem({ type: 'world', id });
+      return;
+    }
+
+    if (target === 'character') {
+      let num = workspace.characters.length + 1;
+      let id = `char_${num}`;
+      const usedIds = new Set(workspace.characters.map((c) => c.id));
+      while (usedIds.has(id)) {
+        num += 1;
+        id = `char_${num}`;
+      }
+      const defaultCommonFields = (workspace.project.defaultCustomCommonFields ?? []).map((tpl) => ({
+        key: tpl.key,
+        label: tpl.label,
+        value: '',
+        multiline: Boolean(tpl.multiline),
+        category: tpl.category,
+      }));
+      const defaultDualFields = (workspace.project.defaultDualFields ?? []).map((tpl) => ({
+        key: tpl.key,
+        label: tpl.label,
+        multiline: Boolean(tpl.multiline),
+      }));
+      const dualInit: Record<string, string> = {};
+      for (const df of defaultDualFields) {
+        dualInit[df.key] = '';
+      }
+      const newChar: CharacterData = {
+        id,
+        filename: `${id}.json`,
+        shortName: cleanTitle.slice(0, 12),
+        common: {
+          name: cleanTitle,
+          ruby: '',
+          ageDisplay: '',
+          relationship: '',
+          callPartner: '',
+          personality: cleanContent,
+          firstPerson: '私',
+          secondPerson: 'あなた',
+          costume: '',
+          speechStyle: '',
+        },
+        customCommonFields: defaultCommonFields,
+        dualFields: defaultDualFields,
+        profiles: {
+          general: { ...dualInit },
+          adult: { ...dualInit },
+        },
+        lockedFields: [],
+        relations: [],
+      };
+      setWorkspace((prev) => {
+        const nextChars = [...prev.characters, newChar];
+        return {
+          ...prev,
+          characters: nextChars,
+          project: {
+            ...prev.project,
+            characterOrder: nextChars.map((c) => c.id),
+          },
+        };
+      });
+      setSelectedItem({ type: 'character', id });
+    }
+  };
+
   const handleExportCurrentScene = () => {
     if (!activeScene) return;
     const { filename, content } = exportScenarioBundle(
@@ -2626,6 +3896,8 @@ export default function App() {
   const leftTreeElement = (
     <LeftTreePane
       activeMode={activeMode}
+      ideas={workspace.ideas ?? []}
+      ideaFolders={workspace.project.ideaFolders ?? []}
       characters={workspace.characters}
       characterFolders={workspace.project.characterFolders ?? []}
       worldSettings={workspace.worldSettings ?? []}
@@ -2633,6 +3905,8 @@ export default function App() {
       plots={workspace.plots}
       scenes={workspace.scenes}
       sceneFolders={workspace.project.sceneFolders ?? []}
+      illustrations={workspace.illustrations ?? []}
+      illustrationFolders={workspace.project.illustrationFolders ?? []}
       selectedItem={selectedItem}
       onSelect={(item) => {
         setSelectedItem(item);
@@ -2640,6 +3914,14 @@ export default function App() {
           setLeftPaneOpen(false);
         }
       }}
+      onAddIdea={handleAddIdea}
+      onDeleteIdea={handleDeleteIdea}
+      onCreateIdeaFolder={handleCreateIdeaFolder}
+      onRenameIdeaFolder={handleRenameIdeaFolder}
+      onDeleteIdeaFolder={handleDeleteIdeaFolder}
+      onMoveIdeaToFolder={handleMoveIdeaToFolder}
+      onReorderIdea={handleReorderIdea}
+      onReorderIdeaFolder={handleReorderIdeaFolder}
       onAddScene={handleAddScene}
       onDeleteScene={handleDeleteScene}
       onCreateSceneFolder={handleCreateSceneFolder}
@@ -2667,6 +3949,14 @@ export default function App() {
       onAddPlot={() => setIsNewPlotModalOpen(true)}
       onDeletePlot={handleDeletePlot}
       onReorderPlot={handleReorderPlot}
+      onAddIllustration={handleAddIllustration}
+      onDeleteIllustration={handleDeleteIllustration}
+      onCreateIllustrationFolder={handleCreateIllustrationFolder}
+      onRenameIllustrationFolder={handleRenameIllustrationFolder}
+      onDeleteIllustrationFolder={handleDeleteIllustrationFolder}
+      onMoveIllustrationToFolder={handleMoveIllustrationToFolder}
+      onReorderIllustration={handleReorderIllustration}
+      onReorderIllustrationFolder={handleReorderIllustrationFolder}
       onImportFiles={(type, files, targetFolder) => void handleImportFiles(type, files, targetFolder)}
       importNotification={importNotification}
       onDismissImportNotification={handleDismissImportNotification}
@@ -2680,6 +3970,10 @@ export default function App() {
       activeMode={activeMode}
       selectedItemType={selectedItem.type}
       scene={activeScene}
+      ideas={workspace.ideas ?? []}
+      ideaFolders={workspace.project.ideaFolders ?? []}
+      illustrations={workspace.illustrations ?? []}
+      illustrationFolders={workspace.project.illustrationFolders ?? []}
       characters={workspace.characters}
       worldSettings={workspace.worldSettings ?? []}
       worldFolders={workspace.project.worldFolders ?? []}
@@ -2688,6 +3982,24 @@ export default function App() {
       onInsertSnippet={(snippet, caretBefore) =>
         sceneEditorRef.current?.insertAtCursor(snippet, caretBefore)
       }
+      onOpenIdea={(id) => {
+        setSelectedItem({ type: 'idea', id });
+        if (isRightOverlay) {
+          setRightPaneOpen(false);
+        }
+      }}
+      onOpenIllustration={(id) => {
+        setSelectedItem({ type: 'illustration', id });
+        if (isRightOverlay) {
+          setRightPaneOpen(false);
+        }
+      }}
+      onOpenIllustrationBoard={() => {
+        setSelectedItem({ type: 'illustration-board' });
+        if (isRightOverlay) {
+          setRightPaneOpen(false);
+        }
+      }}
       isOverlay={isRightOverlay}
       onClose={isRightOverlay ? () => setRightPaneOpen(false) : undefined}
     />
@@ -2696,6 +4008,19 @@ export default function App() {
   const hasMangaScenes = useMemo(
     () => workspace.scenes.some((s) => s.format === 'manga'),
     [workspace.scenes]
+  );
+
+  const exportableImageCount = useMemo(
+    () =>
+      collectExportableImages({
+        ideas: workspace.ideas ?? [],
+        illustrations: workspace.illustrations ?? [],
+        activeMode,
+        visibilityScope: 'mode_default',
+        includeIdeas: true,
+        includeIllustrations: true,
+      }).length,
+    [workspace.ideas, workspace.illustrations, activeMode]
   );
 
   return (
@@ -2725,6 +4050,10 @@ export default function App() {
         isActiveMangaScene={activeScene?.format === 'manga'}
         onOpenMangaExport={(tab, scope) =>
           setMangaExportModal({ isOpen: true, tab, scope })
+        }
+        exportableImageCount={exportableImageCount}
+        onOpenImageExport={() =>
+          setImageExportModal({ isOpen: true, preset: { scope: 'all' } })
         }
         historyCount={historySnapshots.length}
         onOpenHistory={() => {
@@ -2808,9 +4137,12 @@ export default function App() {
               sceneFolders={workspace.project.sceneFolders ?? []}
               characters={workspace.characters}
               worldSettings={workspace.worldSettings ?? []}
+              ideas={workspace.ideas ?? []}
+              illustrations={workspace.illustrations ?? []}
               activePlot={activePlot}
               allPlots={workspace.plots}
               activeMode={activeMode}
+              pendingNamePageJump={pendingNamePageJump}
               splitView={splitView}
               onToggleSplitView={() => setSplitView((v) => !v)}
               verticalWriting={verticalWriting}
@@ -2830,6 +4162,8 @@ export default function App() {
               onOpenMangaExport={(tab = 'csp') =>
                 setMangaExportModal({ isOpen: true, tab, scope: 'current' })
               }
+              onRegisterNameToIllustrations={handleRegisterMangaNamesToIllustrations}
+              onOpenIllustration={(id) => setSelectedItem({ type: 'illustration', id })}
             />
           )}
 
@@ -2926,20 +4260,97 @@ export default function App() {
             />
           )}
 
+          {selectedItem.type === 'idea' && activeIdea && (
+            <IdeaEditorPane
+              idea={activeIdea}
+              ideaFolders={workspace.project.ideaFolders ?? []}
+              activeMode={activeMode}
+              characters={workspace.characters}
+              worldSettings={workspace.worldSettings ?? []}
+              scenes={workspace.scenes}
+              onChange={handleUpdateIdea}
+              onDelete={handleDeleteIdea}
+              onPromote={handlePromoteIdea}
+              onSendImageToEntity={handleSendIdeaImageToEntity}
+              onOpenImageExport={(preset) =>
+                setImageExportModal({ isOpen: true, preset })
+              }
+            />
+          )}
+
+          {selectedItem.type === 'illustration-board' && (
+            <IllustrationGalleryBoard
+              illustrations={workspace.illustrations ?? []}
+              illustrationFolders={workspace.project.illustrationFolders ?? []}
+              characters={workspace.characters}
+              scenes={workspace.scenes}
+              activeMode={activeMode}
+              projectTitle={workspace.project.title}
+              onSelectIllustration={(id) => setSelectedItem({ type: 'illustration', id })}
+              onAddIllustration={handleAddIllustration}
+              onQuickStatusChange={handleQuickIllustrationStatusChange}
+              onImportFiles={(files, targetFolder) =>
+                void handleImportFiles('illustration', files, targetFolder)
+              }
+              onOpenImageExport={(preset) =>
+                setImageExportModal({ isOpen: true, preset })
+              }
+            />
+          )}
+
+          {selectedItem.type === 'illustration' && activeIllustration && (
+            <IllustrationEditorPane
+              illustration={activeIllustration}
+              illustrationFolders={workspace.project.illustrationFolders ?? []}
+              activeMode={activeMode}
+              characters={workspace.characters}
+              worldSettings={workspace.worldSettings ?? []}
+              scenes={workspace.scenes}
+              ideas={workspace.ideas ?? []}
+              onChange={handleUpdateIllustration}
+              onDelete={handleDeleteIllustration}
+              onOpenBoard={() => setSelectedItem({ type: 'illustration-board' })}
+              onOpenCharacter={(id) => setSelectedItem({ type: 'character', id })}
+              onOpenWorld={(id) => setSelectedItem({ type: 'world', id })}
+              onOpenScene={(sceneId) => setSelectedItem({ type: 'scene', id: sceneId })}
+              onOpenIdea={(ideaId) => setSelectedItem({ type: 'idea', id: ideaId })}
+              onOpenImageExport={(preset) =>
+                setImageExportModal({ isOpen: true, preset })
+              }
+            />
+          )}
+
           {!(
+            (selectedItem.type === 'idea' && activeIdea) ||
             (selectedItem.type === 'scene' && activeScene) ||
             (selectedItem.type === 'character' && activeCharacter) ||
             (selectedItem.type === 'world' && activeWorldSetting) ||
-            (selectedItem.type === 'plot' && activePlot)
+            (selectedItem.type === 'plot' && activePlot) ||
+            selectedItem.type === 'illustration-board' ||
+            (selectedItem.type === 'illustration' && activeIllustration)
           ) && (
             <div className="flex h-full flex-col items-center justify-center bg-white p-8 text-center">
               <p className="text-sm font-semibold text-slate-800">
                 選択中の項目がありません
               </p>
               <p className="mt-1 text-xs text-slate-500">
-                左側のプロジェクトツリーから項目を選ぶか、新しいシーン・キャラクターを追加してください。
+                左側のプロジェクトツリーから項目を選ぶか、新しいアイディア・シーン・キャラクターを追加してください。
               </p>
-              <div className="mt-4 flex items-center gap-2">
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleAddIdea(undefined, 'note')}
+                  className="rounded-md border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100"
+                >
+                  アイディアを追加
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleAddIdea(undefined, 'illustration')}
+                  className="rounded-md border border-violet-200 bg-violet-50 px-3 py-1.5 text-xs font-medium text-violet-800 hover:bg-violet-100"
+                >
+                  イラスト案を追加
+                </button>
                 <button
                   type="button"
                   onClick={() => handleAddScene()}
@@ -3079,6 +4490,21 @@ export default function App() {
         activeMode={activeMode}
         initialTab={mangaExportModal.tab}
         initialScope={mangaExportModal.scope}
+      />
+
+      <ImageAssetExportModal
+        isOpen={imageExportModal.isOpen}
+        preset={imageExportModal.preset}
+        projectTitle={workspace.project.title}
+        ideas={workspace.ideas ?? []}
+        illustrations={workspace.illustrations ?? []}
+        ideaFolders={workspace.project.ideaFolders ?? []}
+        illustrationFolders={workspace.project.illustrationFolders ?? []}
+        characters={workspace.characters}
+        worldSettings={workspace.worldSettings ?? []}
+        scenes={workspace.scenes}
+        activeMode={activeMode}
+        onClose={() => setImageExportModal((prev) => ({ ...prev, isOpen: false }))}
       />
     </div>
   );

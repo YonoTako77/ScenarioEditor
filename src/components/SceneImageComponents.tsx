@@ -17,6 +17,7 @@ import {
 import type {
   ActiveMode,
   CharacterData,
+  IllustrationAssetData,
   ReferenceImage,
   SceneData,
   VisibilityType,
@@ -35,14 +36,15 @@ import {
   splitTextWithSceneImages,
   type ResolvedSceneImage,
 } from '../utils/imageUtils';
+import { getVisibleIllustrationImages } from '../utils/illustrationUtils';
 import { ImageLightboxModal } from './CharacterImageGallery';
 
 export type SceneImageTrayTab = 'scene' | 'library';
-type LibraryFilter = 'all' | 'participating' | 'character' | 'world';
+type LibraryFilter = 'all' | 'participating' | 'illustration' | 'character' | 'world';
 
 interface LibraryImageCandidate {
   ref: string;
-  sourceType: 'character' | 'world';
+  sourceType: 'illustration' | 'character' | 'world';
   sourceName: string;
   isParticipating?: boolean;
   image: ReferenceImage;
@@ -52,8 +54,10 @@ function buildLibraryCandidates(
   scene: SceneData,
   characters: CharacterData[],
   worldSettings: WorldSettingData[],
-  activeMode: ActiveMode
+  activeMode: ActiveMode,
+  illustrations: IllustrationAssetData[] = []
 ): {
+  illustItems: LibraryImageCandidate[];
   charItems: LibraryImageCandidate[];
   worldItems: LibraryImageCandidate[];
   participatingCount: number;
@@ -96,11 +100,25 @@ function buildLibraryCandidates(
     }
   }
 
+  const illustItems: LibraryImageCandidate[] = [];
+  for (const item of illustrations) {
+    const visible = getVisibleIllustrationImages(item, activeMode);
+    for (const img of visible) {
+      illustItems.push({
+        ref: `illust:${item.id}:${img.id}`,
+        sourceType: 'illustration',
+        sourceName: item.title,
+        image: img,
+      });
+    }
+  }
+
   return {
+    illustItems,
     charItems,
     worldItems,
     participatingCount,
-    total: charItems.length + worldItems.length,
+    total: illustItems.length + charItems.length + worldItems.length,
   };
 }
 
@@ -108,6 +126,7 @@ interface SceneImageTrayProps {
   scene: SceneData;
   characters: CharacterData[];
   worldSettings: WorldSettingData[];
+  illustrations?: IllustrationAssetData[];
   activeMode: ActiveMode;
   activeTab?: SceneImageTrayTab;
   onChangeActiveTab?: (tab: SceneImageTrayTab) => void;
@@ -120,6 +139,7 @@ export const SceneImageTray: React.FC<SceneImageTrayProps> = ({
   scene,
   characters,
   worldSettings,
+  illustrations = [],
   activeMode,
   activeTab: controlledTab,
   onChangeActiveTab,
@@ -194,8 +214,8 @@ export const SceneImageTray: React.FC<SceneImageTrayProps> = ({
   }, [scene.body]);
 
   const libraryItems = useMemo(
-    () => buildLibraryCandidates(scene, characters, worldSettings, activeMode),
-    [scene, characters, worldSettings, activeMode]
+    () => buildLibraryCandidates(scene, characters, worldSettings, activeMode, illustrations),
+    [scene, characters, worldSettings, activeMode, illustrations]
   );
 
   const filteredLibrary = useMemo(() => {
@@ -208,8 +228,15 @@ export const SceneImageTray: React.FC<SceneImageTrayProps> = ({
       );
     };
 
+    const illustItems =
+      libraryFilter === 'character' ||
+      libraryFilter === 'world' ||
+      libraryFilter === 'participating'
+        ? []
+        : libraryItems.illustItems.filter(matchesQuery);
+
     const charItems =
-      libraryFilter === 'world'
+      libraryFilter === 'world' || libraryFilter === 'illustration'
         ? []
         : libraryItems.charItems.filter((item) => {
             if (libraryFilter === 'participating' && !item.isParticipating) return false;
@@ -217,14 +244,17 @@ export const SceneImageTray: React.FC<SceneImageTrayProps> = ({
           });
 
     const worldItems =
-      libraryFilter === 'character' || libraryFilter === 'participating'
+      libraryFilter === 'character' ||
+      libraryFilter === 'participating' ||
+      libraryFilter === 'illustration'
         ? []
         : libraryItems.worldItems.filter(matchesQuery);
 
     return {
+      illustItems,
       charItems,
       worldItems,
-      total: charItems.length + worldItems.length,
+      total: illustItems.length + charItems.length + worldItems.length,
     };
   }, [libraryItems, libraryFilter, libraryQuery]);
 
@@ -416,7 +446,7 @@ export const SceneImageTray: React.FC<SceneImageTrayProps> = ({
               }`}
             >
               <Users className="h-3 w-3" />
-              <span>キャラ／世界観から引用</span>
+              <span>イラスト／キャラ／世界観から引用</span>
               <span className="font-code text-[10px] opacity-80 tabular-nums">
                 ({libraryItems.total})
               </span>
@@ -741,6 +771,9 @@ export const SceneImageTray: React.FC<SceneImageTrayProps> = ({
                 {(
                   [
                     ['all', `すべて (${libraryItems.total})`],
+                    ...(libraryItems.illustItems.length > 0
+                      ? [['illustration', `イラスト管理 (${libraryItems.illustItems.length})`]]
+                      : []),
                     ...(libraryItems.participatingCount > 0
                       ? [['participating', `登場キャラ (${libraryItems.participatingCount})`]]
                       : []),
@@ -772,6 +805,89 @@ export const SceneImageTray: React.FC<SceneImageTrayProps> = ({
               </div>
             ) : (
               <div className="space-y-2.5">
+                {filteredLibrary.illustItems.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-1 text-[11px] font-semibold text-violet-700">
+                      <ImageIcon className="h-3 w-3 text-violet-500" />
+                      <span>イラスト管理アセット（容量増加なしで引用挿入）</span>
+                    </div>
+                    <div className="flex gap-2 overflow-x-auto pb-1">
+                      {filteredLibrary.illustItems.map((item, idx) => {
+                        const wasInserted = justInsertedKey === item.ref;
+                        return (
+                          <div
+                            key={item.ref}
+                            className="flex w-44 shrink-0 flex-col overflow-hidden rounded-lg border border-violet-200/80 bg-white"
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setLightboxState({
+                                  images: filteredLibrary.illustItems.map((x) => x.image),
+                                  index: idx,
+                                })
+                              }
+                              className="group relative flex h-20 w-full items-center justify-center overflow-hidden bg-[radial-gradient(#cbd5e1_1px,transparent_1px)] [background-size:10px_10px] bg-slate-50 p-1"
+                              title="クリックして拡大確認"
+                            >
+                              <img
+                                src={item.image.dataUrl}
+                                alt={item.image.label || item.sourceName}
+                                className="max-h-full max-w-full object-contain transition-transform duration-150 group-hover:scale-[1.03]"
+                              />
+                              <span
+                                aria-hidden="true"
+                                className="pointer-events-none absolute right-1 top-1 rounded bg-slate-900/65 p-1 text-white opacity-0 transition-opacity group-hover:opacity-100"
+                              >
+                                <Maximize2 className="h-2.5 w-2.5" />
+                              </span>
+                            </button>
+                            <div className="space-y-1 border-t border-slate-100 p-1.5">
+                              <div className="truncate text-[11px] font-medium text-slate-800">
+                                {item.sourceName}
+                                {item.image.label ? ` / ${item.image.label}` : ''}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  triggerInsertWithFeedback(
+                                    item.ref,
+                                    formatSceneImageTag(
+                                      item.ref,
+                                      item.image.label
+                                        ? `${item.sourceName}（${item.image.label}）`
+                                        : item.sourceName
+                                    )
+                                  )
+                                }
+                                className={`flex w-full items-center justify-center gap-1 rounded px-2 py-1 text-[10px] font-medium transition-colors ${
+                                  wasInserted
+                                    ? 'bg-emerald-600 text-white'
+                                    : isAdult
+                                      ? 'bg-rose-700 text-white hover:bg-rose-800'
+                                      : 'bg-violet-700 text-white hover:bg-violet-800'
+                                }`}
+                              >
+                                {wasInserted ? (
+                                  <>
+                                    <Check className="h-3 w-3" />
+                                    <span>挿入しました</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <CornerDownLeft className="h-3 w-3" />
+                                    <span>カーソル行へ挿入</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 {filteredLibrary.charItems.length > 0 && (
                   <div className="space-y-1.5">
                     <div className="flex items-center gap-1 text-[11px] font-semibold text-slate-600">
@@ -1360,6 +1476,7 @@ interface RichScenePreviewProps {
   scene: SceneData;
   characters: CharacterData[];
   worldSettings: WorldSettingData[];
+  illustrations?: IllustrationAssetData[];
   activeMode: ActiveMode;
   verticalWriting?: boolean;
   monospace?: boolean;
@@ -1371,6 +1488,7 @@ export const RichScenePreview: React.FC<RichScenePreviewProps> = ({
   scene,
   characters,
   worldSettings,
+  illustrations = [],
   activeMode,
   verticalWriting = false,
   monospace = false,
@@ -1402,7 +1520,8 @@ export const RichScenePreview: React.FC<RichScenePreviewProps> = ({
         scene,
         characters,
         worldSettings,
-        activeMode
+        activeMode,
+        illustrations
       );
       if (!resolved) {
         merged.push({ kind: 'missing', ref: seg.ref, caption: seg.caption });
@@ -1430,7 +1549,7 @@ export const RichScenePreview: React.FC<RichScenePreviewProps> = ({
     }
 
     return { enriched, lightboxList };
-  }, [compiledText, scene, characters, worldSettings, activeMode]);
+  }, [compiledText, scene, characters, worldSettings, activeMode, illustrations]);
 
   useEffect(() => {
     setLightboxIndex(null);
@@ -1546,11 +1665,13 @@ export const RichScenePreview: React.FC<RichScenePreviewProps> = ({
 
           const { resolved, lightboxIdx } = item;
           const sourceBadge =
-            resolved.source === 'character'
-              ? `キャラ: ${resolved.sourceName}`
-              : resolved.source === 'world'
-                ? `世界観: ${resolved.sourceName}`
-                : null;
+            resolved.source === 'illustration'
+              ? `イラスト: ${resolved.sourceName}`
+              : resolved.source === 'character'
+                ? `キャラ: ${resolved.sourceName}`
+                : resolved.source === 'world'
+                  ? `世界観: ${resolved.sourceName}`
+                  : null;
 
           return (
             <figure
@@ -1614,6 +1735,7 @@ interface MangaPanelImageStripProps {
   scene: SceneData;
   characters: CharacterData[];
   worldSettings: WorldSettingData[];
+  illustrations?: IllustrationAssetData[];
   activeMode: ActiveMode;
   onRemoveTag: (rawTag: string) => void;
 }
@@ -1623,6 +1745,7 @@ export const MangaPanelImageStrip: React.FC<MangaPanelImageStripProps> = ({
   scene,
   characters,
   worldSettings,
+  illustrations = [],
   activeMode,
   onRemoveTag,
 }) => {
@@ -1638,14 +1761,15 @@ export const MangaPanelImageStrip: React.FC<MangaPanelImageStripProps> = ({
         scene,
         characters,
         worldSettings,
-        activeMode
+        activeMode,
+        illustrations
       );
       if (resolved && resolved.visibleInMode) {
         resolvedList.push({ raw: tag.raw, resolved });
       }
     }
     return resolvedList;
-  }, [visualText, scene, characters, worldSettings, activeMode]);
+  }, [visualText, scene, characters, worldSettings, activeMode, illustrations]);
 
   if (items.length === 0) return null;
 
@@ -1675,11 +1799,13 @@ export const MangaPanelImageStrip: React.FC<MangaPanelImageStripProps> = ({
               </div>
               <div className="flex items-center gap-1 text-[9px] text-slate-400">
                 <span>
-                  {entry.resolved.source === 'character'
-                    ? `キャラ: ${entry.resolved.sourceName}`
-                    : entry.resolved.source === 'world'
-                      ? `世界観: ${entry.resolved.sourceName}`
-                      : 'シーン画像'}
+                  {entry.resolved.source === 'illustration'
+                    ? `イラスト: ${entry.resolved.sourceName}`
+                    : entry.resolved.source === 'character'
+                      ? `キャラ: ${entry.resolved.sourceName}`
+                      : entry.resolved.source === 'world'
+                        ? `世界観: ${entry.resolved.sourceName}`
+                        : 'シーン画像'}
                 </span>
                 {entry.resolved.image.visibility === 'adult_only' && (
                   <span className="rounded bg-rose-600 px-1 text-white">R18</span>

@@ -7,10 +7,15 @@ import {
   CheckCircle2,
   Copy,
   CornerDownLeft,
+  ExternalLink,
   FileWarning,
   HelpCircle,
+  Image as ImageIcon,
+  LayoutGrid,
+  Lightbulb,
   Lock,
   Maximize2,
+  Palette,
   User,
   X,
 } from 'lucide-react';
@@ -18,11 +23,28 @@ import {
   STANDARD_CHARACTER_CATEGORIES,
   type ActiveMode,
   type CharacterData,
+  type IdeaKind,
+  type IdeaNoteData,
+  type IdeaStatus,
+  type IllustrationAssetData,
+  type IllustrationAssetStatus,
   type ProofreadIssue,
   type SceneData,
   type SelectedItem,
   type WorldSettingData,
 } from '../types/scenario';
+import {
+  IDEA_STATUS_META,
+  ILLUSTRATION_ASPECT_META,
+  ILLUSTRATION_PURPOSE_META,
+} from '../utils/ideaUtils';
+import {
+  ILLUSTRATION_ASSET_STATUS_META,
+  ILLUSTRATION_ASSET_STATUS_ORDER,
+  getVisibleIllustrationImages,
+  getVisibilityLabel,
+  isIllustrationVisibleInMode,
+} from '../utils/illustrationUtils';
 import {
   filterReferenceImagesForMode,
   formatSceneImageTag,
@@ -41,12 +63,19 @@ interface RightInspectorPaneProps {
   activeMode: ActiveMode;
   selectedItemType: SelectedItem['type'];
   scene: SceneData | null;
+  ideas: IdeaNoteData[];
+  ideaFolders: string[];
+  illustrations: IllustrationAssetData[];
+  illustrationFolders: string[];
   characters: CharacterData[];
   worldSettings: WorldSettingData[];
   worldFolders: string[];
   cursorIndex: number;
   onJumpToLine: (line: number) => void;
   onInsertSnippet: (snippet: string, placeCaretBefore?: string) => void;
+  onOpenIdea?: (ideaId: string) => void;
+  onOpenIllustration?: (illustrationId: string) => void;
+  onOpenIllustrationBoard?: () => void;
   isOverlay?: boolean;
   onClose?: () => void;
 }
@@ -55,21 +84,45 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
   activeMode,
   selectedItemType,
   scene,
+  ideas,
+  ideaFolders,
+  illustrations,
+  illustrationFolders,
   characters,
   worldSettings,
   worldFolders,
   cursorIndex,
   onJumpToLine,
   onInsertSnippet,
+  onOpenIdea,
+  onOpenIllustration,
+  onOpenIllustrationBoard,
   isOverlay = false,
   onClose,
 }) => {
   const [activeTab, setActiveTab] = useState<InspectorTab>('reference');
-  const [referenceMode, setReferenceMode] = useState<'character' | 'world'>('character');
+  const [referenceMode, setReferenceMode] = useState<
+    'character' | 'world' | 'illustration' | 'idea'
+  >('character');
   const [manualCharId, setManualCharId] = useState<string>('');
   const [selectedWorldFolderFilter, setSelectedWorldFolderFilter] = useState<string>('__all__');
   const [worldSearchQuery, setWorldSearchQuery] = useState<string>('');
   const [selectedWorldId, setSelectedWorldId] = useState<string>('');
+  const [selectedIdeaFolderFilter, setSelectedIdeaFolderFilter] = useState<string>('__all__');
+  const [selectedIdeaStatusFilter, setSelectedIdeaStatusFilter] = useState<'all' | IdeaStatus>('all');
+  const [selectedIdeaKindFilter, setSelectedIdeaKindFilter] = useState<'all' | IdeaKind>('all');
+  const [ideaSearchQuery, setIdeaSearchQuery] = useState<string>('');
+  const [selectedIdeaId, setSelectedIdeaId] = useState<string>('');
+  const [ideaLightboxIndex, setIdeaLightboxIndex] = useState<number | null>(null);
+  const [selectedIllustFolderFilter, setSelectedIllustFolderFilter] = useState<string>('__all__');
+  const [selectedIllustStatusFilter, setSelectedIllustStatusFilter] = useState<
+    'all' | IllustrationAssetStatus
+  >('all');
+  const [illustSearchQuery, setIllustSearchQuery] = useState<string>('');
+  const [selectedIllustId, setSelectedIllustId] = useState<string>('');
+  const [selectedIllustImageIdx, setSelectedIllustImageIdx] = useState<number>(0);
+  const [illustLightboxIndex, setIllustLightboxIndex] = useState<number | null>(null);
+  const [insertedIdeaKey, setInsertedIdeaKey] = useState<string | null>(null);
   const [copiedVarKey, setCopiedVarKey] = useState<string | null>(null);
   const [insertedImgKey, setInsertedImgKey] = useState<string | null>(null);
   const [selectedImageIdx, setSelectedImageIdx] = useState(0);
@@ -220,6 +273,129 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
     }
     return items;
   }, [activeWorldItem, isAdult]);
+
+  const filteredIdeas = useMemo(() => {
+    const q = ideaSearchQuery.trim().toLowerCase();
+    return ideas.filter((item) => {
+      if (selectedIdeaFolderFilter === '__root__' && item.folder) return false;
+      if (
+        selectedIdeaFolderFilter !== '__all__' &&
+        selectedIdeaFolderFilter !== '__root__' &&
+        item.folder !== selectedIdeaFolderFilter
+      ) {
+        return false;
+      }
+      if (selectedIdeaStatusFilter !== 'all' && item.status !== selectedIdeaStatusFilter) {
+        return false;
+      }
+      const itemKind: IdeaKind = item.kind === 'illustration' ? 'illustration' : 'note';
+      if (selectedIdeaKindFilter !== 'all' && itemKind !== selectedIdeaKindFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        item.title.toLowerCase().includes(q) ||
+        item.body.toLowerCase().includes(q) ||
+        (item.tags ?? []).some((t) => t.toLowerCase().includes(q)) ||
+        item.id.toLowerCase().includes(q)
+      );
+    });
+  }, [
+    ideas,
+    selectedIdeaFolderFilter,
+    selectedIdeaStatusFilter,
+    selectedIdeaKindFilter,
+    ideaSearchQuery,
+  ]);
+
+  const activeIdeaItem = useMemo(() => {
+    if (filteredIdeas.length === 0) return null;
+    if (selectedIdeaId) {
+      const found = filteredIdeas.find((i) => i.id === selectedIdeaId);
+      if (found) return found;
+    }
+    return filteredIdeas[0];
+  }, [filteredIdeas, selectedIdeaId]);
+
+  const visibleIllustrationsInMode = useMemo(
+    () => illustrations.filter((item) => isIllustrationVisibleInMode(item, activeMode)),
+    [illustrations, activeMode]
+  );
+
+  const filteredIllustrations = useMemo(() => {
+    const q = illustSearchQuery.trim().toLowerCase();
+    return visibleIllustrationsInMode.filter((item) => {
+      if (selectedIllustFolderFilter === '__root__' && item.folder) return false;
+      if (
+        selectedIllustFolderFilter !== '__all__' &&
+        selectedIllustFolderFilter !== '__root__' &&
+        item.folder !== selectedIllustFolderFilter
+      ) {
+        return false;
+      }
+      if (selectedIllustStatusFilter !== 'all' && item.status !== selectedIllustStatusFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        item.title.toLowerCase().includes(q) ||
+        (item.summary ?? '').toLowerCase().includes(q) ||
+        (item.tags ?? []).some((t) => t.toLowerCase().includes(q)) ||
+        (item.assignee ?? '').toLowerCase().includes(q) ||
+        item.id.toLowerCase().includes(q)
+      );
+    });
+  }, [
+    visibleIllustrationsInMode,
+    selectedIllustFolderFilter,
+    selectedIllustStatusFilter,
+    illustSearchQuery,
+  ]);
+
+  const activeIllustItem = useMemo(() => {
+    if (filteredIllustrations.length === 0) return null;
+    if (selectedIllustId) {
+      const found = filteredIllustrations.find((i) => i.id === selectedIllustId);
+      if (found) return found;
+    }
+    return filteredIllustrations[0];
+  }, [filteredIllustrations, selectedIllustId]);
+
+  const visibleIllustImages = useMemo(() => {
+    if (!activeIllustItem) return [];
+    return getVisibleIllustrationImages(activeIllustItem, activeMode);
+  }, [activeIllustItem, activeMode]);
+
+  useEffect(() => {
+    if (!activeIllustItem) {
+      setSelectedIllustImageIdx(0);
+      setIllustLightboxIndex(null);
+      return;
+    }
+    const mainIdx = activeIllustItem.mainImageId
+      ? visibleIllustImages.findIndex((img) => img.id === activeIllustItem.mainImageId)
+      : 0;
+    setSelectedIllustImageIdx(mainIdx >= 0 ? mainIdx : 0);
+    setIllustLightboxIndex(null);
+  }, [activeIllustItem?.id, activeMode, visibleIllustImages]);
+
+  useEffect(() => {
+    if (visibleIllustImages.length === 0) {
+      setSelectedIllustImageIdx(0);
+      setIllustLightboxIndex(null);
+    } else if (selectedIllustImageIdx >= visibleIllustImages.length) {
+      setSelectedIllustImageIdx(0);
+    }
+  }, [visibleIllustImages.length, selectedIllustImageIdx]);
+
+  const handleInsertIdeaText = (ideaId: string, text: string) => {
+    if (!scene || !text.trim()) return;
+    onInsertSnippet(text);
+    setInsertedIdeaKey(ideaId);
+    window.setTimeout(() => {
+      setInsertedIdeaKey((prev) => (prev === ideaId ? null : prev));
+    }, 1500);
+  };
 
   // Real-time zero-AI proofreading
   const issues: ProofreadIssue[] = useMemo(() => {
@@ -484,18 +660,18 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
         {/* TAB 1: Reference */}
         {activeTab === 'reference' && (
           <div className="space-y-4">
-            {/* Reference Sub-switcher: キャラクター / 世界観 */}
+            {/* Reference Sub-switcher: キャラ / 世界観 / イラスト / アイディア */}
             <div
               role="tablist"
               aria-label="参照対象を切り替え"
-              className="grid grid-cols-2 rounded-md border border-slate-200 bg-slate-100/80 p-0.5 text-[11px]"
+              className="grid grid-cols-4 rounded-md border border-slate-200 bg-slate-100/80 p-0.5 text-[10px]"
             >
               <button
                 type="button"
                 role="tab"
                 aria-selected={referenceMode === 'character'}
                 onClick={() => setReferenceMode('character')}
-                className={`flex items-center justify-center gap-1 rounded px-2 py-1 font-medium transition-colors ${
+                className={`flex items-center justify-center gap-0.5 rounded px-1 py-1 font-medium transition-colors ${
                   referenceMode === 'character'
                     ? isAdult
                       ? 'bg-white text-rose-800 shadow-2xs'
@@ -504,8 +680,8 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
                 }`}
               >
                 <User className="h-3 w-3 shrink-0" />
-                <span>キャラクター</span>
-                <span className="font-code text-[10px] text-slate-400 tabular-nums">
+                <span className="truncate">キャラ</span>
+                <span className="font-code text-[9px] text-slate-400 tabular-nums">
                   {characters.length}
                 </span>
               </button>
@@ -514,7 +690,7 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
                 role="tab"
                 aria-selected={referenceMode === 'world'}
                 onClick={() => setReferenceMode('world')}
-                className={`flex items-center justify-center gap-1 rounded px-2 py-1 font-medium transition-colors ${
+                className={`flex items-center justify-center gap-0.5 rounded px-1 py-1 font-medium transition-colors ${
                   referenceMode === 'world'
                     ? isAdult
                       ? 'bg-white text-rose-800 shadow-2xs'
@@ -523,14 +699,628 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
                 }`}
               >
                 <BookOpen className="h-3 w-3 shrink-0" />
-                <span>世界観</span>
-                <span className="font-code text-[10px] text-slate-400 tabular-nums">
+                <span className="truncate">世界観</span>
+                <span className="font-code text-[9px] text-slate-400 tabular-nums">
                   {worldSettings.length}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={referenceMode === 'illustration'}
+                onClick={() => setReferenceMode('illustration')}
+                className={`flex items-center justify-center gap-0.5 rounded px-1 py-1 font-medium transition-colors ${
+                  referenceMode === 'illustration'
+                    ? isAdult
+                      ? 'bg-white text-rose-800 shadow-2xs'
+                      : 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                <ImageIcon className="h-3 w-3 shrink-0" />
+                <span className="truncate">イラスト</span>
+                <span className="font-code text-[9px] text-slate-400 tabular-nums">
+                  {visibleIllustrationsInMode.length}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={referenceMode === 'idea'}
+                onClick={() => setReferenceMode('idea')}
+                className={`flex items-center justify-center gap-0.5 rounded px-1 py-1 font-medium transition-colors ${
+                  referenceMode === 'idea'
+                    ? isAdult
+                      ? 'bg-white text-rose-800 shadow-2xs'
+                      : 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                <Lightbulb className="h-3 w-3 shrink-0" />
+                <span className="truncate">案</span>
+                <span className="font-code text-[9px] text-slate-400 tabular-nums">
+                  {ideas.length}
                 </span>
               </button>
             </div>
 
-            {referenceMode === 'world' ? (
+            {referenceMode === 'illustration' ? (
+              <div className="space-y-3">
+                {/* Filter & Search */}
+                <div className="rounded-lg border border-slate-200 bg-white p-2.5 space-y-2">
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={selectedIllustFolderFilter}
+                      onChange={(e) => setSelectedIllustFolderFilter(e.target.value)}
+                      aria-label="イラストフォルダで絞り込み"
+                      className="min-w-0 flex-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-1 text-[11px] text-slate-700 focus:outline-none"
+                    >
+                      <option value="__all__">
+                        全フォルダ ({visibleIllustrationsInMode.length})
+                      </option>
+                      {illustrationFolders.map((f) => (
+                        <option key={f} value={f}>
+                          {f} ({visibleIllustrationsInMode.filter((i) => i.folder === f).length})
+                        </option>
+                      ))}
+                      {visibleIllustrationsInMode.some((i) => !i.folder) && (
+                        <option value="__root__">
+                          直下 ({visibleIllustrationsInMode.filter((i) => !i.folder).length})
+                        </option>
+                      )}
+                    </select>
+                    <select
+                      value={selectedIllustStatusFilter}
+                      onChange={(e) =>
+                        setSelectedIllustStatusFilter(
+                          e.target.value as 'all' | IllustrationAssetStatus
+                        )
+                      }
+                      aria-label="イラスト工程で絞り込み"
+                      className="rounded border border-slate-200 bg-slate-50 px-1.5 py-1 text-[11px] text-slate-700 focus:outline-none"
+                    >
+                      <option value="all">全工程</option>
+                      {ILLUSTRATION_ASSET_STATUS_ORDER.map((st) => (
+                        <option key={st} value={st}>
+                          {ILLUSTRATION_ASSET_STATUS_META[st].label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={illustSearchQuery}
+                      onChange={(e) => setIllustSearchQuery(e.target.value)}
+                      placeholder="タイトル・タグ・メモで検索..."
+                      aria-label="イラストをキーワード検索"
+                      className="min-w-0 flex-1 rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-800 placeholder:text-slate-400 focus:border-slate-400 focus:bg-white focus:outline-none"
+                    />
+                    {onOpenIllustrationBoard && (
+                      <button
+                        type="button"
+                        onClick={onOpenIllustrationBoard}
+                        title="イラスト一覧・進行ボードを開く"
+                        className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[10px] font-medium text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+                      >
+                        <LayoutGrid className="h-3 w-3" />
+                        <span>一覧</span>
+                      </button>
+                    )}
+                  </div>
+                  {filteredIllustrations.length > 0 && (
+                    <select
+                      value={activeIllustItem?.id ?? ''}
+                      onChange={(e) => {
+                        setSelectedIllustId(e.target.value);
+                        setIllustLightboxIndex(null);
+                      }}
+                      aria-label="参照するイラストを選択"
+                      className="w-full rounded border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-800 focus:border-slate-400 focus:outline-none"
+                    >
+                      {filteredIllustrations.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          [{ILLUSTRATION_ASSET_STATUS_META[item.status].label}] {item.title}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+
+                {activeIllustItem ? (
+                  <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-2.5">
+                    <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span
+                            className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                              ILLUSTRATION_ASSET_STATUS_META[activeIllustItem.status].badgeClass
+                            }`}
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                ILLUSTRATION_ASSET_STATUS_META[activeIllustItem.status].dotClass
+                              }`}
+                            />
+                            {ILLUSTRATION_ASSET_STATUS_META[activeIllustItem.status].label}
+                          </span>
+                          <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600">
+                            {ILLUSTRATION_PURPOSE_META[activeIllustItem.purpose].label}
+                          </span>
+                          {activeIllustItem.visibility !== 'common' && (
+                            <span
+                              className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                                activeIllustItem.visibility === 'adult_only'
+                                  ? 'border-rose-200 bg-rose-50 text-rose-700'
+                                  : 'border-slate-200 bg-slate-50 text-slate-600'
+                              }`}
+                            >
+                              {getVisibilityLabel(activeIllustItem.visibility)}
+                            </span>
+                          )}
+                        </div>
+                        <h4 className="mt-1 truncate text-xs font-semibold text-slate-900">
+                          {activeIllustItem.title}
+                        </h4>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
+                          {activeIllustItem.aspectRatio && (
+                            <span>
+                              {ILLUSTRATION_ASPECT_META[activeIllustItem.aspectRatio].label}
+                            </span>
+                          )}
+                          {activeIllustItem.sizeMemo && (
+                            <span className="font-code">{activeIllustItem.sizeMemo}</span>
+                          )}
+                          {activeIllustItem.folder && (
+                            <span className="rounded bg-slate-100 px-1 py-0 text-slate-500">
+                              {activeIllustItem.folder}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      {onOpenIllustration && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenIllustration(activeIllustItem.id)}
+                          title="このイラストを編集画面で開く"
+                          className="inline-flex shrink-0 items-center gap-0.5 rounded border border-slate-200 bg-slate-50 px-1.5 py-1 text-[10px] font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                        >
+                          <ExternalLink className="h-3 w-3" />
+                          <span>開く</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Preview image + diff thumbnails + scene insert */}
+                    {visibleIllustImages.length > 0 ? (
+                      (() => {
+                        const activeImg =
+                          visibleIllustImages[selectedIllustImageIdx] ?? visibleIllustImages[0];
+                        const imgRef = `illust:${activeIllustItem.id}:${activeImg.id}`;
+                        const imgKey = `illust-ref:${activeIllustItem.id}:${activeImg.id}`;
+                        const caption = activeImg.label || activeIllustItem.title;
+                        return (
+                          <div className="space-y-2">
+                            <div className="group relative overflow-hidden rounded-md border border-slate-200 bg-slate-50">
+                              <img
+                                src={activeImg.dataUrl}
+                                alt={caption}
+                                onClick={() => setIllustLightboxIndex(selectedIllustImageIdx)}
+                                className="mx-auto max-h-56 w-full cursor-zoom-in object-contain"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setIllustLightboxIndex(selectedIllustImageIdx)}
+                                title="拡大表示"
+                                aria-label="イラストを拡大表示"
+                                className="absolute right-1.5 top-1.5 rounded bg-slate-900/70 p-1 text-white opacity-0 transition-opacity group-hover:opacity-100"
+                              >
+                                <Maximize2 className="h-3 w-3" />
+                              </button>
+                              <div className="flex items-center justify-between border-t border-slate-100 bg-white/95 px-2 py-1 text-[10px] text-slate-600">
+                                <span className="truncate font-medium">
+                                  {activeImg.label || '画像'}
+                                </span>
+                                <span className="font-code text-slate-400 tabular-nums shrink-0">
+                                  {selectedIllustImageIdx + 1}/{visibleIllustImages.length}
+                                </span>
+                              </div>
+                            </div>
+
+                            {visibleIllustImages.length > 1 && (
+                              <div className="flex gap-1.5 overflow-x-auto pb-0.5">
+                                {visibleIllustImages.map((img, idx) => (
+                                  <button
+                                    key={img.id}
+                                    type="button"
+                                    onClick={() => setSelectedIllustImageIdx(idx)}
+                                    title={img.label || `差分 ${idx + 1}`}
+                                    className={`h-11 w-11 shrink-0 overflow-hidden rounded border transition-all ${
+                                      idx === selectedIllustImageIdx
+                                        ? isAdult
+                                          ? 'border-rose-500 ring-1 ring-rose-300'
+                                          : 'border-slate-800 ring-1 ring-slate-300'
+                                        : 'border-slate-200 opacity-75 hover:opacity-100'
+                                    }`}
+                                  >
+                                    <img
+                                      src={img.dataUrl}
+                                      alt={img.label || ''}
+                                      className="h-full w-full object-cover"
+                                    />
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+
+                            <button
+                              type="button"
+                              disabled={!scene}
+                              onClick={() => handleInsertReferenceImage(imgKey, imgRef, caption)}
+                              title={
+                                scene
+                                  ? 'この画像をカーソル位置へ [IMG] タグで挿入'
+                                  : 'シーン編集中に本文へ挿入できます'
+                              }
+                              className={`flex w-full items-center justify-center gap-1 rounded border px-2 py-1.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                                insertedImgKey === imgKey
+                                  ? 'border-emerald-300 bg-emerald-600 text-white'
+                                  : isAdult
+                                    ? 'border-rose-200 bg-rose-50/70 text-rose-800 hover:bg-rose-700 hover:text-white'
+                                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-800 hover:text-white'
+                              }`}
+                            >
+                              {insertedImgKey === imgKey ? (
+                                <>
+                                  <Check className="h-3 w-3 shrink-0" />
+                                  <span>本文へ挿入しました</span>
+                                </>
+                              ) : (
+                                <>
+                                  <CornerDownLeft className="h-3 w-3 shrink-0" />
+                                  <span>この画像を本文へ挿入</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        );
+                      })()
+                    ) : (
+                      <div className="rounded-md border border-dashed border-slate-200 bg-slate-50/70 px-3 py-5 text-center text-[11px] text-slate-400">
+                        現在のモードで表示できる画像がありません
+                      </div>
+                    )}
+
+                    {/* Summary / Composition notes */}
+                    {(activeIllustItem.summary?.trim() ||
+                      activeIllustItem.composition?.trim() ||
+                      activeIllustItem.lighting?.trim() ||
+                      activeIllustItem.mood?.trim()) && (
+                      <div className="space-y-1.5 rounded-md border border-slate-100 bg-slate-50/70 p-2 text-[11px] text-slate-700">
+                        {activeIllustItem.summary?.trim() && (
+                          <p className="whitespace-pre-wrap break-words leading-relaxed">
+                            {activeIllustItem.summary}
+                          </p>
+                        )}
+                        {(activeIllustItem.composition ||
+                          activeIllustItem.lighting ||
+                          activeIllustItem.mood) && (
+                          <div className="flex flex-wrap gap-1 border-t border-slate-200/70 pt-1.5 text-[10px] text-slate-500">
+                            {activeIllustItem.composition && (
+                              <span>構図: {activeIllustItem.composition}</span>
+                            )}
+                            {activeIllustItem.lighting && (
+                              <span>・光: {activeIllustItem.lighting}</span>
+                            )}
+                            {activeIllustItem.mood && <span>・雰囲気: {activeIllustItem.mood}</span>}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {(activeIllustItem.tags ?? []).length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {(activeIllustItem.tags ?? []).map((tag) => (
+                          <span
+                            key={tag}
+                            className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600"
+                          >
+                            #{tag}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-slate-200 bg-white p-4 text-center text-xs text-slate-400">
+                    {visibleIllustrationsInMode.length === 0
+                      ? '現在のモードで参照できるイラストがまだ登録されていません'
+                      : '条件に一致するイラストがありません'}
+                  </div>
+                )}
+              </div>
+            ) : referenceMode === 'idea' ? (
+              <div className="space-y-3">
+                {/* Filter & Search */}
+                <div className="rounded-lg border border-slate-200 bg-white p-2.5 space-y-2">
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={selectedIdeaFolderFilter}
+                      onChange={(e) => setSelectedIdeaFolderFilter(e.target.value)}
+                      aria-label="アイディアフォルダで絞り込み"
+                      className="min-w-0 flex-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-1 text-[11px] text-slate-700 focus:outline-none"
+                    >
+                      <option value="__all__">全フォルダ ({ideas.length})</option>
+                      {ideaFolders.map((f) => (
+                        <option key={f} value={f}>
+                          {f} ({ideas.filter((i) => i.folder === f).length})
+                        </option>
+                      ))}
+                      {ideas.some((i) => !i.folder) && (
+                        <option value="__root__">
+                          直下 ({ideas.filter((i) => !i.folder).length})
+                        </option>
+                      )}
+                    </select>
+                    <select
+                      value={selectedIdeaStatusFilter}
+                      onChange={(e) =>
+                        setSelectedIdeaStatusFilter(e.target.value as 'all' | IdeaStatus)
+                      }
+                      aria-label="ステータスで絞り込み"
+                      className="rounded border border-slate-200 bg-slate-50 px-1.5 py-1 text-[11px] text-slate-700 focus:outline-none"
+                    >
+                      <option value="all">全状態</option>
+                      <option value="spark">着想中</option>
+                      <option value="drafting">整理中</option>
+                      <option value="adopted">採用済み</option>
+                    </select>
+                    <select
+                      value={selectedIdeaKindFilter}
+                      onChange={(e) =>
+                        setSelectedIdeaKindFilter(e.target.value as 'all' | IdeaKind)
+                      }
+                      aria-label="種別で絞り込み"
+                      className="rounded border border-slate-200 bg-slate-50 px-1.5 py-1 text-[11px] text-slate-700 focus:outline-none"
+                    >
+                      <option value="all">全種別</option>
+                      <option value="note">テキスト</option>
+                      <option value="illustration">イラスト案</option>
+                    </select>
+                  </div>
+                  <input
+                    type="text"
+                    value={ideaSearchQuery}
+                    onChange={(e) => setIdeaSearchQuery(e.target.value)}
+                    placeholder="タイトル・本文・タグで検索..."
+                    aria-label="アイディアをキーワード検索"
+                    className="w-full rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-800 placeholder:text-slate-400 focus:border-slate-400 focus:bg-white focus:outline-none"
+                  />
+                  {filteredIdeas.length > 0 && (
+                    <select
+                      value={activeIdeaItem?.id ?? ''}
+                      onChange={(e) => {
+                        setSelectedIdeaId(e.target.value);
+                        setIdeaLightboxIndex(null);
+                      }}
+                      aria-label="参照するアイディアを選択"
+                      className="w-full rounded border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-800 focus:border-slate-400 focus:outline-none"
+                    >
+                      {filteredIdeas.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.kind === 'illustration' ? '[イラスト] ' : ''}[
+                          {IDEA_STATUS_META[item.status ?? 'spark'].label}] {item.title}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+
+                {activeIdeaItem ? (
+                  <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-2.5">
+                    <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {activeIdeaItem.kind === 'illustration' && (
+                            <span className="inline-flex shrink-0 items-center gap-1 rounded border border-violet-200 bg-violet-50 px-1.5 py-0.5 text-[10px] font-medium text-violet-700">
+                              <Palette className="h-2.5 w-2.5" />
+                              イラスト案
+                            </span>
+                          )}
+                          <span
+                            className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                              IDEA_STATUS_META[activeIdeaItem.status ?? 'spark'].badgeClass
+                            }`}
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                IDEA_STATUS_META[activeIdeaItem.status ?? 'spark'].dotClass
+                              }`}
+                            />
+                            {IDEA_STATUS_META[activeIdeaItem.status ?? 'spark'].label}
+                          </span>
+                          {activeIdeaItem.folder && (
+                            <span className="truncate font-code text-[10px] text-slate-400">
+                              {activeIdeaItem.folder}/
+                            </span>
+                          )}
+                        </div>
+                        <h4 className="mt-1 text-xs font-semibold text-slate-900 break-words">
+                          {activeIdeaItem.title}
+                        </h4>
+                      </div>
+                      {onOpenIdea && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenIdea(activeIdeaItem.id)}
+                          title="アイディア編集画面で開く"
+                          className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-1 text-[10px] font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                        >
+                          <ExternalLink className="h-3 w-3" />
+                          <span>開く</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Illustration metadata summary & moodboard preview */}
+                    {activeIdeaItem.kind === 'illustration' && (() => {
+                      const spec = activeIdeaItem.illustration;
+                      const visibleImgs = filterReferenceImagesForMode(
+                        activeIdeaItem.images,
+                        activeMode
+                      );
+                      return (
+                        <div className="space-y-2 rounded-md border border-violet-100 bg-violet-50/40 p-2">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-violet-900">
+                            {spec?.purpose && (
+                              <span className="rounded bg-white px-1.5 py-0.5 font-medium border border-violet-200/80">
+                                {ILLUSTRATION_PURPOSE_META[spec.purpose].label}
+                              </span>
+                            )}
+                            {spec?.aspectRatio && (
+                              <span className="rounded bg-white px-1.5 py-0.5 font-code border border-violet-200/80">
+                                {ILLUSTRATION_ASPECT_META[spec.aspectRatio].label}
+                              </span>
+                            )}
+                            {spec?.sizeMemo && (
+                              <span className="text-slate-600">{spec.sizeMemo}</span>
+                            )}
+                          </div>
+                          {(spec?.composition || spec?.lighting || spec?.mood) && (
+                            <div className="space-y-0.5 text-[10px] text-slate-700">
+                              {spec.composition && <p>構図: {spec.composition}</p>}
+                              {spec.lighting && <p>光・時間帯: {spec.lighting}</p>}
+                              {spec.mood && <p>雰囲気: {spec.mood}</p>}
+                            </div>
+                          )}
+                          {(spec?.colorPalette ?? []).length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1">
+                              {(spec?.colorPalette ?? []).map((sw, swIdx) => (
+                                <span
+                                  key={`${sw.hex}_${swIdx}`}
+                                  title={`${sw.label || sw.hex} (${sw.hex})`}
+                                  className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[9px] text-slate-600"
+                                >
+                                  <span
+                                    className="h-2.5 w-2.5 rounded-xs border border-slate-300"
+                                    style={{ backgroundColor: sw.hex }}
+                                  />
+                                  <span>{sw.label || sw.hex}</span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          {visibleImgs.length > 0 && (
+                            <div className="grid grid-cols-3 gap-1.5 pt-0.5">
+                              {visibleImgs.map((img, idx) => (
+                                <button
+                                  key={img.id}
+                                  type="button"
+                                  onClick={() => setIdeaLightboxIndex(idx)}
+                                  title={img.label || 'クリックで拡大'}
+                                  className="group relative aspect-square overflow-hidden rounded border border-slate-200 bg-white"
+                                >
+                                  <img
+                                    src={img.dataUrl}
+                                    alt={img.label || '参考画像'}
+                                    className="h-full w-full object-cover"
+                                  />
+                                  <span className="absolute right-0.5 bottom-0.5 rounded bg-slate-900/65 p-0.5 text-white opacity-0 group-hover:opacity-100">
+                                    <Maximize2 className="h-2.5 w-2.5" />
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {(activeIdeaItem.tags ?? []).length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {(activeIdeaItem.tags ?? []).map((tag) => (
+                          <span
+                            key={tag}
+                            className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600"
+                          >
+                            #{tag}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="max-h-72 overflow-y-auto rounded-md border border-slate-100 bg-slate-50/70 p-2.5 text-xs leading-relaxed text-slate-700 whitespace-pre-wrap break-words">
+                      {activeIdeaItem.body.trim() || '（本文はまだ空です）'}
+                    </div>
+
+                    {/* Quick actions: Insert into scene / Copy */}
+                    <div className="flex items-stretch gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={!scene || !activeIdeaItem.body.trim()}
+                        onClick={() =>
+                          handleInsertIdeaText(activeIdeaItem.id, activeIdeaItem.body)
+                        }
+                        title={
+                          scene
+                            ? 'このメモの本文をカーソル位置に挿入'
+                            : 'シーン編集中に本文へ挿入できます'
+                        }
+                        className={`flex min-w-0 flex-1 items-center justify-center gap-1 rounded border px-2 py-1.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                          insertedIdeaKey === activeIdeaItem.id
+                            ? 'border-emerald-300 bg-emerald-600 text-white'
+                            : isAdult
+                              ? 'border-rose-200 bg-rose-50/70 text-rose-800 hover:bg-rose-700 hover:text-white'
+                              : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-800 hover:text-white'
+                        }`}
+                      >
+                        {insertedIdeaKey === activeIdeaItem.id ? (
+                          <>
+                            <Check className="h-3 w-3 shrink-0" />
+                            <span>本文へ挿入しました</span>
+                          </>
+                        ) : (
+                          <>
+                            <CornerDownLeft className="h-3 w-3 shrink-0" />
+                            <span>本文へ挿入</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!activeIdeaItem.body.trim()}
+                        onClick={() =>
+                          copyVariableNotation(
+                            `idea:${activeIdeaItem.id}`,
+                            activeIdeaItem.body
+                          )
+                        }
+                        title="メモ本文をコピー"
+                        className="inline-flex shrink-0 items-center justify-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50"
+                      >
+                        {copiedVarKey === `idea:${activeIdeaItem.id}` ? (
+                          <>
+                            <Check className="h-3 w-3 text-emerald-600" />
+                            <span className="text-emerald-700">済</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3" />
+                            <span>コピー</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-slate-200 bg-white p-4 text-center text-xs text-slate-400">
+                    {ideas.length === 0
+                      ? 'アイディアがまだ登録されていません'
+                      : '条件に一致するアイディアがありません'}
+                  </div>
+                )}
+              </div>
+            ) : referenceMode === 'world' ? (
               <div className="space-y-3">
                 {/* Filter & Search */}
                 <div className="rounded-lg border border-slate-200 bg-white p-2.5 space-y-2">
@@ -1650,6 +2440,22 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = ({
         onChangeIndex={setWorldLightboxIndex}
         onClose={() => setWorldLightboxIndex(null)}
         altFallback={activeWorldItem ? `${activeWorldItem.name}の設定画像` : '世界観設定画像'}
+      />
+
+      <ImageLightboxModal
+        images={filterReferenceImagesForMode(activeIdeaItem?.images, activeMode)}
+        activeIndex={ideaLightboxIndex}
+        onChangeIndex={setIdeaLightboxIndex}
+        onClose={() => setIdeaLightboxIndex(null)}
+        altFallback={activeIdeaItem ? `${activeIdeaItem.title}の参考画像` : 'イラスト案の参考画像'}
+      />
+
+      <ImageLightboxModal
+        images={visibleIllustImages}
+        activeIndex={illustLightboxIndex}
+        onChangeIndex={setIllustLightboxIndex}
+        onClose={() => setIllustLightboxIndex(null)}
+        altFallback={activeIllustItem ? `${activeIllustItem.title}のイラスト` : 'イラスト'}
       />
     </aside>
   );

@@ -7,6 +7,7 @@ import {
   FolderSync,
   HardDrive,
   History,
+  Image as ImageIcon,
   PanelLeft,
   PanelRight,
   RotateCcw,
@@ -37,6 +38,8 @@ interface HeaderBarProps {
   hasMangaScenes: boolean;
   isActiveMangaScene: boolean;
   onOpenMangaExport: (tab: 'csp' | 'script', scope: 'current' | 'all') => void;
+  exportableImageCount?: number;
+  onOpenImageExport?: () => void;
   historyCount: number;
   onOpenHistory: () => void;
   leftPaneOpen: boolean;
@@ -64,6 +67,8 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   hasMangaScenes,
   isActiveMangaScene,
   onOpenMangaExport,
+  exportableImageCount = 0,
+  onOpenImageExport,
   historyCount,
   onOpenHistory,
   leftPaneOpen,
@@ -481,6 +486,31 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               >
                 <span>作画・ネーム共有用脚本</span>
                 <span className="font-code text-[11px] text-slate-400">.txt / .md</span>
+              </button>
+            </>
+          )}
+
+          {onOpenImageExport && (
+            <>
+              <div className="my-1 border-t border-slate-100" />
+              <div className="px-3 py-1 text-[10px] font-medium text-slate-400">
+                画像アセット書き出し
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenImageExport();
+                  setExportOpen(false);
+                }}
+                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <ImageIcon className="h-3.5 w-3.5 text-violet-600" />
+                  <span>アイディア・イラスト画像を一括書き出し...</span>
+                </span>
+                <span className="shrink-0 font-code text-[11px] text-slate-400">
+                  {exportableImageCount}枚
+                </span>
               </button>
             </>
           )}

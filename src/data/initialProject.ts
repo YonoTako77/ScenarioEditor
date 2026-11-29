@@ -308,6 +308,27 @@ export const INITIAL_WORKSPACE: ScenarioWorkspace = {
 [R18_BLOCK_END]`,
     },
   ],
+  ideas: [
+    {
+      id: 'idea_01_story_seed',
+      filename: 'idea_01_story_seed.md',
+      title: '物語の着想メモ（放課後の図書館）',
+      status: 'drafting',
+      tags: ['導入', '関係性', '伏線'],
+      body: `## コアとなるフック
+- 夕暮れの旧校舎・図書室で、2人だけが知っている「押し花の栞」の約束。
+- 昼間は先輩と後輩として少し距離があるのに、夜・ふたりきりになると一気に距離が縮まるギャップ。
+
+## 使いたいセリフの断片
+- 「放課後のチャイムが鳴ってから10分後、ここはずっと二人だけの場所」
+- 「先輩、今度こそ貸してくれた本の感想、最後まで聞いてくれますか？」
+
+## 詰めていくToDo
+- [x] ふたりの呼び方と立場（図書委員の先輩・後輩）を決める
+- [ ] 旧校舎の取り壊し話を入れるか検討する
+- [ ] 押し花の栞に隠したメッセージの内容を具体化する`,
+    },
+  ],
 };
 
 export type ProjectTemplateType = 'minimal' | 'kishotenketsu' | 'manga' | 'sample';
@@ -343,6 +364,7 @@ export function createWorkspaceFromTemplate({
         characterFolders: cloned.project.characterFolders ?? [],
         worldFolders: cloned.project.worldFolders ?? [...DEFAULT_WORLD_FOLDERS],
         sceneFolders: cloned.project.sceneFolders ?? [],
+        ideaFolders: cloned.project.ideaFolders ?? [],
       },
     };
   }
@@ -368,10 +390,12 @@ export function createWorkspaceFromTemplate({
             sceneIds: beats.map((b) => b.id),
           },
         ],
+        ideaFolders: [],
         characterFolders: [],
         worldFolders: [...DEFAULT_WORLD_FOLDERS],
         sceneFolders: [],
       },
+      ideas: [],
       characters: [],
       worldSettings: [],
       plots: [
@@ -479,10 +503,12 @@ export function createWorkspaceFromTemplate({
             sceneIds: [sceneId],
           },
         ],
+        ideaFolders: [],
         characterFolders: [],
         worldFolders: [...DEFAULT_WORLD_FOLDERS],
         sceneFolders: ['第1話'],
       },
+      ideas: cloneWorkspace(INITIAL_WORKSPACE).ideas ?? [],
       characters: cloneWorkspace(INITIAL_WORKSPACE).characters,
       worldSettings: cloneWorkspace(INITIAL_WORKSPACE).worldSettings ?? [],
       plots: [
@@ -541,10 +567,12 @@ export function createWorkspaceFromTemplate({
           sceneIds: [sceneId],
         },
       ],
+      ideaFolders: [],
       characterFolders: [],
       worldFolders: [...DEFAULT_WORLD_FOLDERS],
       sceneFolders: [],
     },
+    ideas: [],
     characters: [],
     worldSettings: [],
     plots: [

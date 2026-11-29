@@ -1,6 +1,7 @@
 import type {
   ActiveMode,
   CharacterData,
+  IllustrationAssetData,
   ReferenceImage,
   SceneData,
   VisibilityType,
@@ -10,6 +11,8 @@ import type {
 export const MAX_REFERENCE_IMAGES = 6;
 export const MAX_CHARACTER_IMAGES = MAX_REFERENCE_IMAGES;
 export const MAX_SCENE_IMAGES = 10;
+export const MAX_IDEA_IMAGES = 10;
+export const MAX_ILLUSTRATION_IMAGES = 12;
 export const MAX_IMAGE_LONG_EDGE = 1200;
 export const MAX_INPUT_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB
 
@@ -356,7 +359,7 @@ export function splitTextWithSceneImages(text: string): ScenePreviewSegment[] {
 export interface ResolvedSceneImage {
   ref: string;
   caption: string;
-  source: 'scene' | 'character' | 'world';
+  source: 'scene' | 'character' | 'world' | 'illustration';
   sourceName: string;
   image: ReferenceImage;
   visibleInMode: boolean;
@@ -368,7 +371,8 @@ export function resolveSceneImageRef(
   scene: SceneData | null | undefined,
   characters: CharacterData[],
   worldSettings: WorldSettingData[],
-  mode: ActiveMode
+  mode: ActiveMode,
+  illustrations: IllustrationAssetData[] = []
 ): ResolvedSceneImage | null {
   const trimmed = ref.trim();
   if (!trimmed) return null;
@@ -417,7 +421,32 @@ export function resolveSceneImageRef(
     return null;
   }
 
-  // 3. Scene-local image: <imgId> or scene:<imgId>
+  // 3. Managed Illustration image: illust:<illustId>:<imgId>
+  if (trimmed.startsWith('illust:')) {
+    const parts = trimmed.split(':');
+    if (parts.length >= 3) {
+      const illustId = parts[1];
+      const imgId = parts.slice(2).join(':');
+      const illustItem = illustrations.find((it) => it.id === illustId);
+      const img = illustItem?.images?.find((i) => i.id === imgId);
+      if (illustItem && img) {
+        const visibleInMode =
+          isReferenceImageVisibleInMode(illustItem.visibility, mode) &&
+          isReferenceImageVisibleInMode(img.visibility, mode);
+        return {
+          ref: trimmed,
+          caption: caption || img.label || illustItem.title,
+          source: 'illustration',
+          sourceName: illustItem.title,
+          image: img,
+          visibleInMode,
+        };
+      }
+    }
+    return null;
+  }
+
+  // 4. Scene-local image: <imgId> or scene:<imgId>
   const localId = trimmed.startsWith('scene:') ? trimmed.slice('scene:'.length) : trimmed;
   const localImg = scene?.images?.find((i) => i.id === localId);
   if (localImg) {
