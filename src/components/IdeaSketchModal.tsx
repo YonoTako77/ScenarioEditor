@@ -10,6 +10,7 @@ import {
   Eye,
   EyeOff,
   Grid,
+  GripVertical,
   Highlighter,
   Layers,
   Lock,
@@ -27,6 +28,7 @@ import type {
   ActiveMode,
   IllustrationAspectRatio,
   ReferenceImage,
+  SketchLayerBlendMode,
   VisibilityType,
 } from '../types/scenario';
 import { ILLUSTRATION_ASPECT_META } from '../utils/ideaUtils';
@@ -60,6 +62,7 @@ import {
   LAYER_OPACITY_MAX,
   LAYER_OPACITY_MIN,
   MAX_SKETCH_LAYERS,
+  moveLayerRelativeToTarget,
   reorderLayerList,
   resolveRestoredActiveLayerId,
   serializeSketchLayersForSave,
@@ -116,11 +119,39 @@ const BRUSH_SIZES = [
   { id: 'l', label: '太', width: 11 },
 ] as const;
 
+const LAYER_THUMB_WIDTH = 48;
+const LAYER_THUMB_HEIGHT = 36;
+const LAYER_DRAG_THRESHOLD_PX = 4;
+
 function createOffscreenCanvas(width: number, height: number): HTMLCanvasElement {
   const c = document.createElement('canvas');
   c.width = width;
   c.height = height;
   return c;
+}
+
+function renderLayerThumbnailDataUrl(
+  sourceCanvas: HTMLCanvasElement | undefined,
+  thumbCanvas: HTMLCanvasElement
+): string {
+  const ctx = thumbCanvas.getContext('2d');
+  if (!ctx) return '';
+  ctx.clearRect(0, 0, thumbCanvas.width, thumbCanvas.height);
+  if (!sourceCanvas || sourceCanvas.width <= 0 || sourceCanvas.height <= 0) {
+    return '';
+  }
+  const rect = computeContainFitRect(
+    sourceCanvas.width,
+    sourceCanvas.height,
+    thumbCanvas.width,
+    thumbCanvas.height
+  );
+  ctx.drawImage(sourceCanvas, rect.x, rect.y, rect.width, rect.height);
+  try {
+    return thumbCanvas.toDataURL('image/png');
+  } catch {
+    return '';
+  }
 }
 
 interface LoadedSavedLayer {
@@ -155,6 +186,20 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
   const displayCanvasRef = useRef<HTMLCanvasElement>(null);
   const layerCanvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const markerBufferCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const thumbCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  // Layer D&D refs (Pointer-event based for mouse / trackpad / pen / touch / iframe safety)
+  const layerRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const layerDragRef = useRef<{
+    pointerId: number;
+    sourceId: string;
+    startY: number;
+    active: boolean;
+  } | null>(null);
+  const dropIndicatorRef = useRef<{
+    targetId: string;
+    position: 'above' | 'below';
+  } | null>(null);
 
   const activeStrokeRef = useRef<{
     pointerId: number;
@@ -192,6 +237,12 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
   const [renamingLayerId, setRenamingLayerId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState<string>('');
   const [layerNotice, setLayerNotice] = useState<string | null>(null);
+  const [layerThumbnails, setLayerThumbnails] = useState<Record<string, string>>({});
+  const [draggingLayerId, setDraggingLayerId] = useState<string | null>(null);
+  const [dropIndicator, setDropIndicator] = useState<{
+    targetId: string;
+    position: 'above' | 'below';
+  } | null>(null);
 
   // Sync refs so compositing & pointer handlers always read latest layer stack synchronously
   const layersRef = useRef<SketchLayerMeta[]>(layers);
@@ -256,10 +307,42 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
     return next;
   }, []);
 
+  const ensureThumbCanvas = useCallback((): HTMLCanvasElement => {
+    if (!thumbCanvasRef.current) {
+      thumbCanvasRef.current = createOffscreenCanvas(LAYER_THUMB_WIDTH, LAYER_THUMB_HEIGHT);
+    }
+    return thumbCanvasRef.current;
+  }, []);
+
+  // Option 4: Refresh a single layer's mini thumbnail (only on discrete commits, never during pointermove)
+  const refreshLayerThumbnail = useCallback(
+    (layerId: string) => {
+      const thumbCanvas = ensureThumbCanvas();
+      const src = layerCanvasesRef.current.get(layerId);
+      const url = renderLayerThumbnailDataUrl(src, thumbCanvas);
+      setLayerThumbnails((prev) => (prev[layerId] === url ? prev : { ...prev, [layerId]: url }));
+    },
+    [ensureThumbCanvas]
+  );
+
+  // Option 4: Refresh all layer mini thumbnails (on load, restore, undo-full, merge, resize)
+  const refreshAllLayerThumbnails = useCallback(
+    (list: readonly SketchLayerMeta[]) => {
+      const thumbCanvas = ensureThumbCanvas();
+      const next: Record<string, string> = {};
+      for (const layer of list) {
+        const src = layerCanvasesRef.current.get(layer.id);
+        next[layer.id] = renderLayerThumbnailDataUrl(src, thumbCanvas);
+      }
+      setLayerThumbnails(next);
+    },
+    [ensureThumbCanvas]
+  );
+
   /**
    * Composites all visible layers bottom-to-top onto the visible display canvas,
-   * injecting the in-progress semi-transparent marker buffer at the exact Z-index
-   * of the active layer for true WYSIWYG rendering.
+   * applying each layer's blend mode (normal / multiply) & opacity and injecting
+   * the in-progress semi-transparent marker buffer at the exact Z-index of the active layer.
    */
   const compositeLayersToDisplay = useCallback(
     (overrideLayers?: readonly SketchLayerMeta[]) => {
@@ -280,8 +363,11 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
 
       for (const layer of list) {
         if (!layer.visible) continue;
+        const compositeOp: GlobalCompositeOperation =
+          layer.blendMode === 'multiply' ? 'multiply' : 'source-over';
         const layerCanvas = layerCanvasesRef.current.get(layer.id);
         if (layerCanvas) {
+          ctx.globalCompositeOperation = compositeOp;
           ctx.globalAlpha = clampLayerOpacity(layer.opacity);
           ctx.drawImage(layerCanvas, 0, 0);
         }
@@ -292,6 +378,7 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
           activeStroke.layerId === layer.id &&
           markerBuf
         ) {
+          ctx.globalCompositeOperation = compositeOp;
           ctx.globalAlpha = clampLayerOpacity(layer.opacity) * activeStroke.opacity;
           ctx.drawImage(markerBuf, 0, 0);
         }
@@ -375,8 +462,9 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
       setActiveLayerId(nextActiveId);
       setRenamingLayerId(null);
       compositeLayersToDisplay(nextLayers);
+      refreshAllLayerThumbnails(nextLayers);
     },
-    [ensureMarkerBuffer, compositeLayersToDisplay]
+    [ensureMarkerBuffer, compositeLayersToDisplay, refreshAllLayerThumbnails]
   );
 
   const restoreSavedLayersStack = useCallback(
@@ -419,8 +507,9 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
       setActiveLayerId(nextActiveId);
       setRenamingLayerId(null);
       compositeLayersToDisplay(nextLayers);
+      refreshAllLayerThumbnails(nextLayers);
     },
-    [ensureMarkerBuffer, compositeLayersToDisplay]
+    [ensureMarkerBuffer, compositeLayersToDisplay, refreshAllLayerThumbnails]
   );
 
   // Initialize session metadata whenever modal opens or editingImage changes
@@ -428,6 +517,8 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
     if (!isOpen) return;
 
     activeStrokeRef.current = null;
+    layerDragRef.current = null;
+    dropIndicatorRef.current = null;
     pendingResizeLayersRef.current = null;
     undoStackRef.current = [];
     setCanUndo(false);
@@ -437,6 +528,8 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
     setKeepLayersOnSave(true);
     setRenamingLayerId(null);
     setLayerNotice(null);
+    setDraggingLayerId(null);
+    setDropIndicator(null);
 
     if (editingImage) {
       const rough = isRoughSketchImage(editingImage);
@@ -477,6 +570,7 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
                 visible: layer.visible,
                 locked: layer.locked,
                 opacity: clampLayerOpacity(layer.opacity),
+                blendMode: layer.blendMode === 'multiply' ? 'multiply' : 'normal',
                 isSourceLayer: layer.isSourceLayer,
               },
               img: layer.dataUrl ? await loadImageElement(layer.dataUrl) : null,
@@ -598,6 +692,7 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
       undoStackRef.current = [];
       setCanUndo(false);
       compositeLayersToDisplay(pending.layersMeta);
+      refreshAllLayerThumbnails(pending.layersMeta);
       return;
     }
 
@@ -637,6 +732,7 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
     restoreSavedLayersStack,
     initializeLayerStack,
     compositeLayersToDisplay,
+    refreshAllLayerThumbnails,
   ]);
 
   // Re-composite whenever layer metadata (visibility / opacity / order) updates
@@ -714,6 +810,7 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
       setLayers(entry.layersMeta);
       setActiveLayerId(entry.activeLayerId);
       compositeLayersToDisplay(entry.layersMeta);
+      refreshLayerThumbnail(entry.layerId);
     } else {
       const restoredMap = new Map<string, HTMLCanvasElement>();
       for (const layer of entry.layersMeta) {
@@ -731,13 +828,20 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
       setLayers(entry.layersMeta);
       setActiveLayerId(entry.activeLayerId);
       compositeLayersToDisplay(entry.layersMeta);
+      refreshAllLayerThumbnails(entry.layersMeta);
     }
 
     setCanUndo(undoStackRef.current.length > 0);
-  }, [dims.width, dims.height, compositeLayersToDisplay]);
+  }, [
+    dims.width,
+    dims.height,
+    compositeLayersToDisplay,
+    refreshLayerThumbnail,
+    refreshAllLayerThumbnails,
+  ]);
 
   // ============================================================
-  // Layer Management Operations (方向性B + Options 1-4)
+  // Layer Management Operations (方向性B + 操作案② + Options 1-4)
   // ============================================================
 
   const handleAddLayer = () => {
@@ -766,6 +870,7 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
     setHasUnsavedChanges(true);
     setConfirmDiscard(false);
     compositeLayersToDisplay(nextLayers);
+    refreshLayerThumbnail(newMeta.id);
   };
 
   const handleDuplicateLayer = () => {
@@ -780,6 +885,7 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
       visible: activeLayer.visible,
       locked: false,
       opacity: activeLayer.opacity,
+      blendMode: activeLayer.blendMode,
     });
     const dupCanvas = createOffscreenCanvas(dims.width, dims.height);
     if (sourceCanvas) {
@@ -799,6 +905,7 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
     setHasUnsavedChanges(true);
     setConfirmDiscard(false);
     compositeLayersToDisplay(nextLayers);
+    refreshLayerThumbnail(dupMeta.id);
   };
 
   const handleDeleteLayer = (targetId: string) => {
@@ -826,6 +933,12 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
     activeLayerIdRef.current = nextActiveId;
     setLayers(nextLayers);
     setActiveLayerId(nextActiveId);
+    setLayerThumbnails((prev) => {
+      if (!(targetId in prev)) return prev;
+      const next = { ...prev };
+      delete next[targetId];
+      return next;
+    });
     setHasUnsavedChanges(true);
     setConfirmDiscard(false);
     compositeLayersToDisplay(nextLayers);
@@ -862,19 +975,191 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
     compositeLayersToDisplay(nextLayers);
   };
 
-  const handleReorderActiveLayer = (direction: 'up' | 'down') => {
-    if (!activeLayer) return;
-    const nextLayers = reorderLayerList(layers, activeLayer.id, direction);
-    const changed = nextLayers.some((l, i) => l.id !== layers[i]?.id);
-    if (!changed) return;
-
+  // Option 3: Toggle Normal / Multiply (White Transparent) blend mode
+  const handleChangeLayerBlendMode = (layerId: string, nextBlendMode: SketchLayerBlendMode) => {
+    const current = layersRef.current.find((l) => l.id === layerId);
+    if (!current || current.blendMode === nextBlendMode) return;
     pushFullLayersUndo();
+    const nextLayers = layersRef.current.map((l) =>
+      l.id === layerId ? { ...l, blendMode: nextBlendMode } : l
+    );
     layersRef.current = nextLayers;
     setLayers(nextLayers);
     setHasUnsavedChanges(true);
     setConfirmDiscard(false);
     compositeLayersToDisplay(nextLayers);
   };
+
+  const handleReorderActiveLayer = useCallback(
+    (direction: 'up' | 'down') => {
+      const currentLayers = layersRef.current;
+      const currentActive =
+        currentLayers.find((l) => l.id === activeLayerIdRef.current) ??
+        currentLayers[currentLayers.length - 1];
+      if (!currentActive) return;
+
+      const nextLayers = reorderLayerList(currentLayers, currentActive.id, direction);
+      const changed = nextLayers.some((l, i) => l.id !== currentLayers[i]?.id);
+      if (!changed) return;
+
+      pushFullLayersUndo();
+      layersRef.current = nextLayers;
+      setLayers(nextLayers);
+      setHasUnsavedChanges(true);
+      setConfirmDiscard(false);
+      compositeLayersToDisplay(nextLayers);
+    },
+    [pushFullLayersUndo, compositeLayersToDisplay]
+  );
+
+  // 操作案② + Option 1: Pointer-based Drag & Drop reordering with insertion line
+  const computeLayerDropTarget = useCallback(
+    (clientY: number, sourceId: string): { targetId: string; position: 'above' | 'below' } | null => {
+      const currentLayers = layersRef.current;
+      if (currentLayers.length <= 1) return null;
+
+      // Panel renders top-to-bottom (reverse of bottom-to-top layers array)
+      const displayed = [...currentLayers].reverse();
+      const rowEntries: Array<{ id: string; rect: DOMRect }> = [];
+      for (const layer of displayed) {
+        const el = layerRowRefs.current.get(layer.id);
+        if (el) {
+          rowEntries.push({ id: layer.id, rect: el.getBoundingClientRect() });
+        }
+      }
+      if (rowEntries.length === 0) return null;
+
+      let targetId: string;
+      let position: 'above' | 'below';
+
+      if (clientY <= rowEntries[0].rect.top) {
+        targetId = rowEntries[0].id;
+        position = 'above';
+      } else if (clientY >= rowEntries[rowEntries.length - 1].rect.bottom) {
+        targetId = rowEntries[rowEntries.length - 1].id;
+        position = 'below';
+      } else {
+        let matched: { id: string; rect: DOMRect } | null = null;
+        let closestDist = Infinity;
+        for (const entry of rowEntries) {
+          if (clientY >= entry.rect.top && clientY <= entry.rect.bottom) {
+            matched = entry;
+            break;
+          }
+          const centerY = entry.rect.top + entry.rect.height / 2;
+          const dist = Math.abs(clientY - centerY);
+          if (dist < closestDist) {
+            closestDist = dist;
+            matched = entry;
+          }
+        }
+        if (!matched) return null;
+        targetId = matched.id;
+        position = clientY < matched.rect.top + matched.rect.height / 2 ? 'above' : 'below';
+      }
+
+      if (targetId === sourceId) return null;
+
+      // Hide insertion indicator when the drop would result in no order change
+      const previewOrder = moveLayerRelativeToTarget(currentLayers, sourceId, targetId, position);
+      const changed = previewOrder.some((l, i) => l.id !== currentLayers[i]?.id);
+      if (!changed) return null;
+
+      return { targetId, position };
+    },
+    []
+  );
+
+  const handleLayerDragStart = (
+    e: React.PointerEvent<HTMLButtonElement>,
+    layerId: string
+  ) => {
+    if (e.button !== 0 || layersRef.current.length <= 1 || renamingLayerId) return;
+    e.stopPropagation();
+    e.preventDefault();
+
+    setActiveLayerId(layerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture error on synthetic pointer events
+    }
+
+    layerDragRef.current = {
+      pointerId: e.pointerId,
+      sourceId: layerId,
+      startY: e.clientY,
+      active: false,
+    };
+  };
+
+  const handleLayerDragMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const drag = layerDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    e.preventDefault();
+
+    if (!drag.active) {
+      if (Math.abs(e.clientY - drag.startY) < LAYER_DRAG_THRESHOLD_PX) return;
+      drag.active = true;
+      setDraggingLayerId(drag.sourceId);
+    }
+
+    const nextTarget = computeLayerDropTarget(e.clientY, drag.sourceId);
+    const prevTarget = dropIndicatorRef.current;
+    if (
+      prevTarget?.targetId !== nextTarget?.targetId ||
+      prevTarget?.position !== nextTarget?.position
+    ) {
+      dropIndicatorRef.current = nextTarget;
+      setDropIndicator(nextTarget);
+    }
+  };
+
+  const finishLayerDrag = useCallback(
+    (e?: React.PointerEvent<HTMLButtonElement>, cancelled = false) => {
+      const drag = layerDragRef.current;
+      if (!drag) return;
+      if (e && drag.pointerId !== e.pointerId) return;
+
+      layerDragRef.current = null;
+      if (e) {
+        e.stopPropagation();
+        try {
+          if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          }
+        } catch {
+          // Ignore if capture already released
+        }
+      }
+
+      const indicator = dropIndicatorRef.current;
+      dropIndicatorRef.current = null;
+      setDropIndicator(null);
+      setDraggingLayerId(null);
+
+      if (!cancelled && drag.active && indicator) {
+        const currentLayers = layersRef.current;
+        const nextLayers = moveLayerRelativeToTarget(
+          currentLayers,
+          drag.sourceId,
+          indicator.targetId,
+          indicator.position
+        );
+        const changed = nextLayers.some((l, i) => l.id !== currentLayers[i]?.id);
+        if (changed) {
+          pushFullLayersUndo();
+          layersRef.current = nextLayers;
+          setLayers(nextLayers);
+          setHasUnsavedChanges(true);
+          setConfirmDiscard(false);
+          compositeLayersToDisplay(nextLayers);
+        }
+      }
+    },
+    [pushFullLayersUndo, compositeLayersToDisplay]
+  );
 
   const handleMergeActiveLayerDown = () => {
     if (!activeLayer) return;
@@ -895,7 +1180,8 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
     const tCtx = targetCanvas.getContext('2d');
     if (tCtx) {
       tCtx.save();
-      tCtx.globalCompositeOperation = 'source-over';
+      tCtx.globalCompositeOperation =
+        source.blendMode === 'multiply' ? 'multiply' : 'source-over';
       tCtx.globalAlpha = clampLayerOpacity(source.opacity);
       tCtx.drawImage(sourceCanvas, 0, 0);
       tCtx.restore();
@@ -910,6 +1196,7 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
     setHasUnsavedChanges(true);
     setConfirmDiscard(false);
     compositeLayersToDisplay(nextLayers);
+    refreshAllLayerThumbnails(nextLayers);
     showTransientNotice(`「${source.name}」を「${target.name}」に統合しました。`);
   };
 
@@ -958,6 +1245,7 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
     setHasUnsavedChanges(true);
     setConfirmDiscard(false);
     compositeLayersToDisplay();
+    refreshLayerThumbnail(activeLayer.id);
   };
 
   const handleAspectChange = (nextAspect: SketchAspectSelection) => {
@@ -1039,8 +1327,9 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
       }
 
       compositeLayersToDisplay();
+      refreshLayerThumbnail(stroke.layerId);
     },
-    [compositeLayersToDisplay]
+    [compositeLayersToDisplay, refreshLayerThumbnail]
   );
 
   const requestClose = useCallback(() => {
@@ -1067,11 +1356,26 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
       } else if (!isEditingInput && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         handleUndo();
+      } else if (
+        !isEditingInput &&
+        !renamingLayerId &&
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        (e.key === 'ArrowUp' || e.key === 'ArrowDown')
+      ) {
+        // Option 2: Alt/Option + Up/Down to reorder active layer
+        e.preventDefault();
+        handleReorderActiveLayer(e.key === 'ArrowUp' ? 'up' : 'down');
       }
     };
     const onWindowBlur = () => {
       if (activeStrokeRef.current) {
         finalizeActiveStroke();
+      }
+      if (layerDragRef.current) {
+        finishLayerDrag(undefined, true);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1080,7 +1384,15 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('blur', onWindowBlur);
     };
-  }, [isOpen, renamingLayerId, requestClose, handleUndo, finalizeActiveStroke]);
+  }, [
+    isOpen,
+    renamingLayerId,
+    requestClose,
+    handleUndo,
+    handleReorderActiveLayer,
+    finalizeActiveStroke,
+    finishLayerDrag,
+  ]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0 || activeStrokeRef.current || isLoadingSource) return;
@@ -1211,14 +1523,15 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, exportCanvas.width, exportCanvas.height);
 
-    // Composite ONLY visible layers bottom-to-top respecting each layer's opacity
+    // Composite ONLY visible layers bottom-to-top respecting each layer's blend mode & opacity
     for (const layer of layersRef.current) {
       if (!layer.visible) continue;
       const layerCanvas = layerCanvasesRef.current.get(layer.id);
       if (!layerCanvas) continue;
       ctx.save();
       ctx.globalAlpha = clampLayerOpacity(layer.opacity);
-      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalCompositeOperation =
+        layer.blendMode === 'multiply' ? 'multiply' : 'source-over';
       ctx.drawImage(layerCanvas, 0, 0);
       ctx.restore();
     }
@@ -1323,7 +1636,7 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
         if (e.target === e.currentTarget) requestClose();
       }}
     >
-      <div className="flex max-h-[94vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl">
+      <div className="flex max-h-[94vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl">
         {/* Top Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
@@ -1634,9 +1947,9 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
             )}
           </div>
 
-          {/* Right: Collapsible Multi-Layer Panel (配置案① + Options 1-4) */}
+          {/* Right: Collapsible Multi-Layer Panel (配置案① + 操作案② + Options 1-4) */}
           {showLayerPanel && (
-            <aside className="flex w-56 shrink-0 flex-col border-l border-slate-200 bg-white">
+            <aside className="flex w-64 shrink-0 flex-col border-l border-slate-200 bg-white">
               {/* Layer Panel Header */}
               <div className="flex items-center justify-between border-b border-slate-200 px-3 py-2">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
@@ -1658,52 +1971,155 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
                 </button>
               </div>
 
-              {/* Option 2: Active Layer Opacity Slider */}
+              {/* Active Layer Opacity Slider + Option 3: Blend Mode Switch */}
               {activeLayer && (
-                <div className="border-b border-slate-100 bg-slate-50/70 px-3 py-2">
-                  <div className="flex items-center justify-between text-[10px] text-slate-600">
-                    <span className="truncate font-medium">
-                      不透明度（{activeLayer.name}）
-                    </span>
-                    <span className="font-code font-semibold text-slate-800 tabular-nums">
-                      {Math.round(activeLayer.opacity * 100)}%
-                    </span>
+                <div className="space-y-2 border-b border-slate-100 bg-slate-50/70 px-3 py-2">
+                  <div>
+                    <div className="flex items-center justify-between text-[10px] text-slate-600">
+                      <span className="truncate font-medium">
+                        不透明度（{activeLayer.name}）
+                      </span>
+                      <span className="font-code font-semibold text-slate-800 tabular-nums">
+                        {Math.round(activeLayer.opacity * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={Math.round(LAYER_OPACITY_MIN * 100)}
+                      max={Math.round(LAYER_OPACITY_MAX * 100)}
+                      step={5}
+                      value={Math.round(activeLayer.opacity * 100)}
+                      onChange={(e) =>
+                        handleChangeLayerOpacity(activeLayer.id, Number(e.target.value) / 100)
+                      }
+                      aria-label="選択中レイヤーの不透明度"
+                      className="mt-1 w-full accent-violet-600"
+                    />
                   </div>
-                  <input
-                    type="range"
-                    min={Math.round(LAYER_OPACITY_MIN * 100)}
-                    max={Math.round(LAYER_OPACITY_MAX * 100)}
-                    step={5}
-                    value={Math.round(activeLayer.opacity * 100)}
-                    onChange={(e) =>
-                      handleChangeLayerOpacity(activeLayer.id, Number(e.target.value) / 100)
-                    }
-                    aria-label="選択中レイヤーの不透明度"
-                    className="mt-1 w-full accent-violet-600"
-                  />
+
+                  {/* Option 3: Blend Mode (通常 / 乗算(白透過)) */}
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      title="乗算にすると白い背景部分が透過され、線画やスキャン元画像の下に色を塗りやすくなります"
+                      className="text-[10px] font-medium text-slate-600"
+                    >
+                      合成モード
+                    </span>
+                    <div className="inline-flex rounded border border-slate-200 bg-white p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => handleChangeLayerBlendMode(activeLayer.id, 'normal')}
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                          activeLayer.blendMode === 'normal'
+                            ? 'bg-slate-800 text-white'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        通常
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleChangeLayerBlendMode(activeLayer.id, 'multiply')}
+                        title="白を透過して下のレイヤーと重ねます（線画・元ラフに最適）"
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                          activeLayer.blendMode === 'multiply'
+                            ? isAdult
+                              ? 'bg-rose-700 text-white'
+                              : 'bg-violet-700 text-white'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        乗算(白透過)
+                      </button>
+                    </div>
+                  </div>
                 </div>
               )}
 
-              {/* Layer Stack List (Top-to-Bottom display) */}
-              <div className="flex-1 space-y-1 overflow-y-auto p-2">
+              {/* Layer Stack List (Top-to-Bottom display with Pointer D&D + Thumbnails) */}
+              <div className="flex-1 space-y-1.5 overflow-y-auto p-2">
                 {[...layers].reverse().map((layer) => {
                   const isSelected = layer.id === activeLayer?.id;
                   const isRenaming = renamingLayerId === layer.id;
+                  const isDragging = draggingLayerId === layer.id;
+                  const showDropAbove =
+                    dropIndicator?.targetId === layer.id && dropIndicator.position === 'above';
+                  const showDropBelow =
+                    dropIndicator?.targetId === layer.id && dropIndicator.position === 'below';
+                  const thumbUrl = layerThumbnails[layer.id];
 
                   return (
                     <div
                       key={layer.id}
-                      onClick={() => {
-                        if (!isRenaming) setActiveLayerId(layer.id);
+                      ref={(el) => {
+                        if (el) {
+                          layerRowRefs.current.set(layer.id, el);
+                        } else {
+                          layerRowRefs.current.delete(layer.id);
+                        }
                       }}
-                      className={`group flex items-center gap-1 rounded-md border px-1.5 py-1.5 text-xs transition-colors cursor-pointer ${
+                      onClick={() => {
+                        if (!isRenaming && !draggingLayerId) setActiveLayerId(layer.id);
+                      }}
+                      className={`group relative flex items-center gap-1 rounded-md border px-1 py-1 text-xs transition-colors cursor-pointer ${
                         isSelected
                           ? isAdult
                             ? 'border-rose-300 bg-rose-50/80 text-rose-950'
                             : 'border-violet-300 bg-violet-50/80 text-violet-950'
                           : 'border-slate-200/80 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
+                      } ${
+                        isDragging
+                          ? isAdult
+                            ? 'opacity-45 ring-1 ring-rose-400 select-none'
+                            : 'opacity-45 ring-1 ring-violet-400 select-none'
+                          : ''
                       }`}
                     >
+                      {/* Option 1: Drop Insertion Line Indicator (Above / Below) */}
+                      {showDropAbove && (
+                        <div
+                          aria-hidden="true"
+                          className={`pointer-events-none absolute -top-[4px] left-1 right-1 z-20 flex items-center ${
+                            isAdult ? 'text-rose-600' : 'text-violet-600'
+                          }`}
+                        >
+                          <span className="h-2 w-2 -ml-0.5 rounded-full bg-current" />
+                          <span className="h-0.5 flex-1 rounded-full bg-current" />
+                        </div>
+                      )}
+                      {showDropBelow && (
+                        <div
+                          aria-hidden="true"
+                          className={`pointer-events-none absolute -bottom-[4px] left-1 right-1 z-20 flex items-center ${
+                            isAdult ? 'text-rose-600' : 'text-violet-600'
+                          }`}
+                        >
+                          <span className="h-2 w-2 -ml-0.5 rounded-full bg-current" />
+                          <span className="h-0.5 flex-1 rounded-full bg-current" />
+                        </div>
+                      )}
+
+                      {/* 操作案②: Pointer Drag Handle */}
+                      <button
+                        type="button"
+                        disabled={layers.length <= 1 || isRenaming}
+                        onPointerDown={(e) => handleLayerDragStart(e, layer.id)}
+                        onPointerMove={handleLayerDragMove}
+                        onPointerUp={(e) => finishLayerDrag(e, false)}
+                        onPointerCancel={(e) => finishLayerDrag(e, true)}
+                        onLostPointerCapture={(e) => finishLayerDrag(e, false)}
+                        onClick={(e) => e.stopPropagation()}
+                        title={
+                          layers.length > 1
+                            ? 'ドラッグしてレイヤーの重なり順を変更'
+                            : 'レイヤーが2枚以上あると並び替えできます'
+                        }
+                        aria-label={`${layer.name}をドラッグして並び替え`}
+                        className="shrink-0 touch-none rounded p-0.5 text-slate-300 transition-colors hover:bg-white hover:text-slate-600 cursor-grab active:cursor-grabbing disabled:cursor-default disabled:opacity-25"
+                      >
+                        <GripVertical className="h-3.5 w-3.5" />
+                      </button>
+
                       {/* Visibility Toggle */}
                       <button
                         type="button"
@@ -1726,7 +2142,23 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
                         )}
                       </button>
 
-                      {/* Layer Name / Inline Rename (Option 4) */}
+                      {/* Option 4: Checkerboard Mini Preview Thumbnail */}
+                      <div
+                        className={`relative h-7 w-9 shrink-0 overflow-hidden rounded border border-slate-200 bg-[repeating-conic-gradient(#e2e8f0_0%_25%,#ffffff_0%_50%)] bg-[length:8px_8px] ${
+                          !layer.visible ? 'opacity-40' : ''
+                        }`}
+                      >
+                        {thumbUrl && (
+                          <img
+                            src={thumbUrl}
+                            alt=""
+                            draggable={false}
+                            className="h-full w-full object-contain select-none pointer-events-none"
+                          />
+                        )}
+                      </div>
+
+                      {/* Layer Name / Inline Rename */}
                       <div className="min-w-0 flex-1">
                         {isRenaming ? (
                           <input
@@ -1757,25 +2189,42 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
                               startRenameLayer(layer);
                             }}
                             title="ダブルクリックでレイヤー名を変更"
-                            className="flex items-center gap-1"
+                            className="min-w-0"
                           >
-                            <span
-                              className={`truncate text-[11px] font-medium ${
-                                !layer.visible ? 'line-through opacity-50' : ''
-                              }`}
-                            >
-                              {layer.name}
-                            </span>
-                            {layer.opacity < 1 && (
-                              <span className="font-code shrink-0 text-[9px] text-slate-400 tabular-nums">
-                                {Math.round(layer.opacity * 100)}%
+                            <div className="flex items-center gap-1">
+                              <span
+                                className={`truncate text-[11px] font-medium ${
+                                  !layer.visible ? 'line-through opacity-50' : ''
+                                }`}
+                              >
+                                {layer.name}
                               </span>
+                            </div>
+                            {(layer.blendMode === 'multiply' || layer.opacity < 1) && (
+                              <div className="mt-0.5 flex items-center gap-1">
+                                {layer.blendMode === 'multiply' && (
+                                  <span
+                                    className={`rounded px-1 text-[9px] font-semibold leading-tight ${
+                                      isAdult
+                                        ? 'bg-rose-100 text-rose-700'
+                                        : 'bg-violet-100 text-violet-700'
+                                    }`}
+                                  >
+                                    乗算
+                                  </span>
+                                )}
+                                {layer.opacity < 1 && (
+                                  <span className="font-code text-[9px] text-slate-400 tabular-nums leading-tight">
+                                    {Math.round(layer.opacity * 100)}%
+                                  </span>
+                                )}
+                              </div>
                             )}
                           </div>
                         )}
                       </div>
 
-                      {/* Quick Rename Pencil Button (Option 4) */}
+                      {/* Quick Rename Pencil Button */}
                       {!isRenaming && (
                         <button
                           type="button"
@@ -1791,7 +2240,7 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
                         </button>
                       )}
 
-                      {/* Option 1: Layer Lock Toggle */}
+                      {/* Layer Lock Toggle */}
                       <button
                         type="button"
                         onClick={(e) => {
@@ -1821,14 +2270,14 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
                 })}
               </div>
 
-              {/* Option 3 & 4: Active Layer Operations Footer Bar */}
+              {/* Active Layer Operations Footer Bar (with Alt+↑/↓ hints) */}
               <div className="flex items-center justify-between gap-1 border-t border-slate-200 bg-slate-50 px-2 py-1.5">
                 <div className="flex items-center gap-0.5">
                   <button
                     type="button"
                     disabled={!canMoveUp}
                     onClick={() => handleReorderActiveLayer('up')}
-                    title="選択レイヤーを1つ上へ移動"
+                    title="選択レイヤーを1つ上へ移動 (Alt+↑)"
                     aria-label="上へ移動"
                     className="rounded p-1 text-slate-600 hover:bg-white hover:text-slate-900 disabled:opacity-30"
                   >
@@ -1838,7 +2287,7 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
                     type="button"
                     disabled={!canMoveDown}
                     onClick={() => handleReorderActiveLayer('down')}
-                    title="選択レイヤーを1つ下へ移動"
+                    title="選択レイヤーを1つ下へ移動 (Alt+↓)"
                     aria-label="下へ移動"
                     className="rounded p-1 text-slate-600 hover:bg-white hover:text-slate-900 disabled:opacity-30"
                   >

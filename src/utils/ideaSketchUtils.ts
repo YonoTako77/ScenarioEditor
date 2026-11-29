@@ -2,6 +2,7 @@ import type {
   IllustrationAspectRatio,
   ReferenceImage,
   SavedSketchLayer,
+  SketchLayerBlendMode,
 } from '../types/scenario';
 import { ILLUSTRATION_ASPECT_META } from './ideaUtils';
 
@@ -139,6 +140,7 @@ export interface SketchLayerMeta {
   visible: boolean;
   locked: boolean;
   opacity: number;
+  blendMode: SketchLayerBlendMode;
   isSourceLayer?: boolean;
 }
 
@@ -158,6 +160,7 @@ export function createSketchLayerMeta(
     visible: true,
     locked: false,
     opacity: 1,
+    blendMode: 'normal',
     ...overrides,
   };
 }
@@ -201,6 +204,30 @@ export function reorderLayerList(
   const next = [...layers];
   const [moved] = next.splice(idx, 1);
   next.splice(targetIdx, 0, moved);
+  return next;
+}
+
+/**
+ * Moves `sourceId` to visually 'above' (higher Z-index) or 'below' (lower Z-index)
+ * relative to `targetId` in the bottom-to-top `layers` array.
+ */
+export function moveLayerRelativeToTarget(
+  layers: readonly SketchLayerMeta[],
+  sourceId: string,
+  targetId: string,
+  position: 'above' | 'below'
+): SketchLayerMeta[] {
+  if (sourceId === targetId) return [...layers];
+  const sourceIdx = layers.findIndex((l) => l.id === sourceId);
+  if (sourceIdx < 0) return [...layers];
+
+  const remaining = layers.filter((l) => l.id !== sourceId);
+  const targetIdx = remaining.findIndex((l) => l.id === targetId);
+  if (targetIdx < 0) return [...layers];
+
+  const insertIdx = position === 'above' ? targetIdx + 1 : targetIdx;
+  const next = [...remaining];
+  next.splice(insertIdx, 0, layers[sourceIdx]);
   return next;
 }
 
@@ -264,7 +291,12 @@ export function shouldPersistSketchLayers(
   if (!keepLayersEnabled || layers.length === 0) return false;
   if (layers.length > 1) return true;
   const sole = layers[0];
-  if (!sole.visible || sole.locked || clampLayerOpacity(sole.opacity) < 1) {
+  if (
+    !sole.visible ||
+    sole.locked ||
+    clampLayerOpacity(sole.opacity) < 1 ||
+    sole.blendMode === 'multiply'
+  ) {
     return true;
   }
   if (!DEFAULT_SINGLE_LAYER_NAMES.has(sole.name.trim())) {
@@ -333,6 +365,9 @@ export function serializeSketchLayersForSave(
       locked: layer.locked,
       opacity: clampLayerOpacity(layer.opacity),
     };
+    if (layer.blendMode === 'multiply') {
+      entry.blendMode = 'multiply';
+    }
     if (layer.isSourceLayer) {
       entry.isSourceLayer = true;
     }

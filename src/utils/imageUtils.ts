@@ -104,6 +104,9 @@ export function normalizeSavedSketchLayers(
       locked,
       opacity,
     };
+    if (raw.blendMode === 'multiply') {
+      entry.blendMode = 'multiply';
+    }
     if (raw.isSourceLayer === true) {
       entry.isSourceLayer = true;
     }

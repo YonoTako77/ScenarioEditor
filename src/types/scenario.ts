@@ -91,12 +91,15 @@ export type CharacterProfile = Record<string, string>;
 
 export type LockableCharacterField = string;
 
+export type SketchLayerBlendMode = 'normal' | 'multiply';
+
 export interface SavedSketchLayer {
   id: string;
   name: string;
   visible: boolean;
   locked: boolean;
   opacity: number;
+  blendMode?: SketchLayerBlendMode;
   isSourceLayer?: boolean;
   /** Transparent WebP/PNG data URL; omitted when the layer is completely blank */
   dataUrl?: string;
