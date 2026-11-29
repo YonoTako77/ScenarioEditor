@@ -9,6 +9,7 @@ import {
   Image as ImageIcon,
   ImagePlus,
   Maximize2,
+  PenTool,
   Star,
   Trash2,
   X,
@@ -28,6 +29,8 @@ interface ImageLightboxModalProps {
   onChangeIndex: (index: number) => void;
   onClose: () => void;
   altFallback?: string;
+  onEditImage?: (image: ReferenceImage) => void;
+  editActionLabel?: string;
 }
 
 export const ImageLightboxModal: React.FC<ImageLightboxModalProps> = ({
@@ -36,6 +39,8 @@ export const ImageLightboxModal: React.FC<ImageLightboxModalProps> = ({
   onChangeIndex,
   onClose,
   altFallback = '設定画像',
+  onEditImage,
+  editActionLabel = 'スケッチ編集',
 }) => {
   const isOpen = activeIndex !== null && activeIndex >= 0 && activeIndex < images.length;
   const current = isOpen ? images[activeIndex] : null;
@@ -106,14 +111,29 @@ export const ImageLightboxModal: React.FC<ImageLightboxModalProps> = ({
               </span>
             )}
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="拡大表示を閉じる"
-            className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white transition-colors"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {onEditImage && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onEditImage(current);
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-100 hover:border-violet-500 hover:bg-violet-700 hover:text-white transition-colors"
+              >
+                <PenTool className="h-3 w-3" />
+                <span>{editActionLabel}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="拡大表示を閉じる"
+              className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white transition-colors"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         {/* Image viewport */}

@@ -2731,8 +2731,10 @@ export default function App() {
     image: ReferenceImage,
     target: SendIdeaImageTarget
   ): { ok: boolean; message: string } => {
+    // Strip multi-layer editing payload when transferring flattened image to Scene/Character/World
+    const { sketchLayers: _dropLayers, sketchActiveLayerId: _dropActiveId, ...flatImage } = image;
     const cloned: ReferenceImage = {
-      ...image,
+      ...flatImage,
       id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       createdAt: new Date().toISOString(),
     };

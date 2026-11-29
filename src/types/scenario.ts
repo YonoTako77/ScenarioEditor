@@ -91,6 +91,17 @@ export type CharacterProfile = Record<string, string>;
 
 export type LockableCharacterField = string;
 
+export interface SavedSketchLayer {
+  id: string;
+  name: string;
+  visible: boolean;
+  locked: boolean;
+  opacity: number;
+  isSourceLayer?: boolean;
+  /** Transparent WebP/PNG data URL; omitted when the layer is completely blank */
+  dataUrl?: string;
+}
+
 export interface ReferenceImage {
   id: string;
   dataUrl: string;
@@ -99,6 +110,9 @@ export interface ReferenceImage {
   width?: number;
   height?: number;
   createdAt?: string;
+  /** Optional preserved layer stack for re-editable idea sketches */
+  sketchLayers?: SavedSketchLayer[];
+  sketchActiveLayerId?: string;
 }
 
 export type CharacterImage = ReferenceImage;

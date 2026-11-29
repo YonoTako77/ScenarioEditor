@@ -50,7 +50,8 @@ import {
 import { downloadSingleImageWithFormat } from '../utils/imageExportEngine';
 import type { ImageExportModalPreset } from './ImageAssetExportModal';
 import { ImageLightboxModal } from './CharacterImageGallery';
-import { IdeaSketchModal } from './IdeaSketchModal';
+import { IdeaSketchModal, type SketchSaveMode } from './IdeaSketchModal';
+import { isRoughSketchImage } from '../utils/ideaSketchUtils';
 
 export interface SendIdeaImageTarget {
   type: 'scene' | 'character' | 'world';
@@ -117,8 +118,10 @@ export const IdeaIllustrationPanel: React.FC<IdeaIllustrationPanelProps> = ({
   const [briefNotice, setBriefNotice] = useState<string | null>(null);
 
   const [isSketchOpen, setIsSketchOpen] = useState(false);
+  const [editingSketchImage, setEditingSketchImage] = useState<ReferenceImage | null>(null);
   const [lightboxImages, setLightboxImages] = useState<ReferenceImage[]>([]);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [lightboxEditable, setLightboxEditable] = useState(false);
 
   // Per-image "Send to main" popover state (Option 5)
   const [sendingImageId, setSendingImageId] = useState<string | null>(null);
@@ -309,16 +312,66 @@ export const IdeaIllustrationPanel: React.FC<IdeaIllustrationPanelProps> = ({
     onChangeImages(images.filter((_, i) => i !== originalIndex));
   };
 
+  const showBoardNotice = (msg: string) => {
+    setBoardNotice(msg);
+    setBoardError(null);
+    window.setTimeout(() => {
+      setBoardNotice((prev) => (prev === msg ? null : prev));
+    }, 2500);
+  };
+
+  const handleOpenNewSketch = () => {
+    setEditingSketchImage(null);
+    setIsSketchOpen(true);
+  };
+
+  const handleOpenEditSketch = (img: ReferenceImage) => {
+    setEditingSketchImage(img);
+    setIsSketchOpen(true);
+  };
+
+  const handleSaveSketch = (sketchImg: ReferenceImage, mode: SketchSaveMode) => {
+    if (mode === 'overwrite') {
+      const exists = images.some((item) => item.id === sketchImg.id);
+      const next = exists
+        ? images.map((item) => (item.id === sketchImg.id ? sketchImg : item))
+        : [...images, sketchImg];
+      onChangeImages(next);
+      showBoardNotice(`「${sketchImg.label || '画像'}」を上書き保存しました`);
+    } else if (mode === 'duplicate') {
+      if (images.length >= MAX_IDEA_IMAGES) {
+        setBoardError(`上限（${MAX_IDEA_IMAGES}枚）に達しているため別案として追加できません。`);
+        return;
+      }
+      const sourceIdx = editingSketchImage
+        ? images.findIndex((item) => item.id === editingSketchImage.id)
+        : -1;
+      const next = [...images];
+      if (sourceIdx >= 0) {
+        next.splice(sourceIdx + 1, 0, sketchImg);
+      } else {
+        next.push(sketchImg);
+      }
+      onChangeImages(next);
+      showBoardNotice(`「${sketchImg.label || '構図ラフ'}」を別案として追加しました`);
+    } else {
+      if (images.length >= MAX_IDEA_IMAGES) {
+        setBoardError(`上限（${MAX_IDEA_IMAGES}枚）に達しているため追加できません。`);
+        return;
+      }
+      onChangeImages([...images, sketchImg]);
+      showBoardNotice(`「${sketchImg.label || '構図ラフ'}」を参考ボードに保存しました`);
+    }
+    setActiveSubTab('board');
+    setCollapsed(false);
+    setEditingSketchImage(null);
+  };
+
   const handleQuickDownloadImage = async (img: ReferenceImage) => {
     try {
       await downloadSingleImageWithFormat(img, idea.title || idea.id, 'png', true);
       const label = img.label?.trim() || '画像';
-      setBoardNotice(`「${label}」をPNGでダウンロードしました`);
-      window.setTimeout(() => {
-        setBoardNotice((prev) =>
-          prev === `「${label}」をPNGでダウンロードしました` ? null : prev
-        );
-      }, 2400);
+      showBoardNotice(`「${label}」をPNGでダウンロードしました`);
     } catch {
       setBoardError('画像の書き出しに失敗しました。');
     }
@@ -804,7 +857,7 @@ export const IdeaIllustrationPanel: React.FC<IdeaIllustrationPanelProps> = ({
                   <button
                     type="button"
                     disabled={images.length >= MAX_IDEA_IMAGES}
-                    onClick={() => setIsSketchOpen(true)}
+                    onClick={handleOpenNewSketch}
                     className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-semibold text-white disabled:opacity-50 ${
                       isAdult
                         ? 'bg-rose-700 hover:bg-rose-800'
@@ -860,34 +913,70 @@ export const IdeaIllustrationPanel: React.FC<IdeaIllustrationPanelProps> = ({
                 <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-4">
                   {displayedEntries.map(({ img, originalIndex }, displayIdx) => {
                     const isSendOpen = sendingImageId === img.id;
+                    const isSketch = isRoughSketchImage(img);
                     return (
                       <div
                         key={img.id}
                         className="relative flex flex-col overflow-hidden rounded-lg border border-slate-200 bg-white"
                       >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setLightboxImages(displayedEntries.map((e) => e.img));
-                            setLightboxIndex(displayIdx);
-                          }}
-                          className="group relative aspect-[4/3] w-full overflow-hidden bg-[repeating-conic-gradient(#f1f5f9_0%_25%,#ffffff_0%_50%)] bg-[length:12px_12px]"
-                        >
-                          <img
-                            src={img.dataUrl}
-                            alt={img.label || '参考画像'}
-                            className="h-full w-full object-contain transition-transform group-hover:scale-[1.02]"
-                          />
-                          <span className="absolute right-1.5 top-1.5 rounded bg-slate-900/70 px-1.5 py-0.5 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100 inline-flex items-center gap-0.5">
-                            <Maximize2 className="h-2.5 w-2.5" />
-                            拡大
-                          </span>
+                        <div className="group relative aspect-[4/3] w-full overflow-hidden bg-[repeating-conic-gradient(#f1f5f9_0%_25%,#ffffff_0%_50%)] bg-[length:12px_12px]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLightboxImages(displayedEntries.map((e) => e.img));
+                              setLightboxIndex(displayIdx);
+                              setLightboxEditable(true);
+                            }}
+                            aria-label={`${img.label || '参考画像'}を拡大表示`}
+                            className="block h-full w-full focus:outline-none"
+                          >
+                            <img
+                              src={img.dataUrl}
+                              alt={img.label || '参考画像'}
+                              className="h-full w-full object-contain transition-transform group-hover:scale-[1.02]"
+                            />
+                          </button>
+
+                          {/* Hover Quick Actions (配置案A: 編集 + 拡大) */}
+                          <div className="absolute right-1.5 top-1.5 z-10 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenEditSketch(img)}
+                              title={
+                                isSketch
+                                  ? 'このラフスケッチを編集画面で開く'
+                                  : 'この画像をスケッチ画面で加筆・赤入れ編集'
+                              }
+                              className="inline-flex items-center gap-0.5 rounded bg-violet-700/90 px-1.5 py-0.5 text-[10px] font-medium text-white shadow-xs hover:bg-violet-800"
+                            >
+                              <PenTool className="h-2.5 w-2.5" />
+                              <span>編集</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setLightboxImages(displayedEntries.map((e) => e.img));
+                                setLightboxIndex(displayIdx);
+                                setLightboxEditable(true);
+                              }}
+                              className="inline-flex items-center gap-0.5 rounded bg-slate-900/75 px-1.5 py-0.5 text-[10px] text-white shadow-xs hover:bg-slate-900"
+                            >
+                              <Maximize2 className="h-2.5 w-2.5" />
+                              <span>拡大</span>
+                            </button>
+                          </div>
+
                           {img.visibility === 'adult_only' && (
-                            <span className="absolute left-1.5 top-1.5 rounded bg-rose-600/90 px-1.5 py-0.5 text-[9px] font-semibold text-white">
+                            <span className="pointer-events-none absolute left-1.5 top-1.5 rounded bg-rose-600/90 px-1.5 py-0.5 text-[9px] font-semibold text-white">
                               R18
                             </span>
                           )}
-                        </button>
+                          {isSketch && (
+                            <span className="pointer-events-none absolute bottom-1.5 left-1.5 rounded bg-slate-900/70 px-1.5 py-0.5 text-[9px] font-medium text-white">
+                              ラフ
+                            </span>
+                          )}
+                        </div>
 
                         <div className="space-y-1.5 p-2">
                           <input
@@ -916,6 +1005,18 @@ export const IdeaIllustrationPanel: React.FC<IdeaIllustrationPanelProps> = ({
                             </select>
 
                             <div className="flex items-center gap-0.5">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenEditSketch(img)}
+                                title={
+                                  isSketch
+                                    ? 'このラフスケッチをスケッチ画面で再編集'
+                                    : 'この画像をスケッチ画面で加筆・赤入れ編集'
+                                }
+                                className="rounded p-1 text-slate-500 hover:bg-violet-50 hover:text-violet-700 transition-colors"
+                              >
+                                <PenTool className="h-3 w-3" />
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => void handleQuickDownloadImage(img)}
@@ -1059,6 +1160,7 @@ export const IdeaIllustrationPanel: React.FC<IdeaIllustrationPanelProps> = ({
                         onClick={() => {
                           setLightboxImages(linkedEntityImages.map((e) => e.image));
                           setLightboxIndex(idx);
+                          setLightboxEditable(false);
                         }}
                         className="group relative flex w-24 shrink-0 flex-col overflow-hidden rounded-md border border-slate-200 bg-white text-left hover:border-violet-400"
                       >
@@ -1083,27 +1185,30 @@ export const IdeaIllustrationPanel: React.FC<IdeaIllustrationPanelProps> = ({
         </div>
       )}
 
-      {/* Option 4: Sketch Pad Modal */}
+      {/* Sketch Pad Modal (Create & Re-edit saved sketches / reference images) */}
       <IdeaSketchModal
         isOpen={isSketchOpen}
         initialAspectRatio={spec.aspectRatio}
         activeMode={activeMode}
         defaultLabel={`構図ラフ ${images.length + 1}`}
-        onClose={() => setIsSketchOpen(false)}
-        onSaveSketch={(sketchImg) => {
-          onChangeImages([...images, sketchImg]);
-          setActiveSubTab('board');
-          setCollapsed(false);
+        editingImage={editingSketchImage}
+        canDuplicate={images.length < MAX_IDEA_IMAGES}
+        onClose={() => {
+          setIsSketchOpen(false);
+          setEditingSketchImage(null);
         }}
+        onSaveSketch={handleSaveSketch}
       />
 
-      {/* Lightbox Modal */}
+      {/* Lightbox Modal (Option 3: Direct edit action for board images) */}
       <ImageLightboxModal
         images={lightboxImages}
         activeIndex={lightboxIndex}
         onChangeIndex={(idx) => setLightboxIndex(idx)}
         onClose={() => setLightboxIndex(null)}
         altFallback="参考画像"
+        onEditImage={lightboxEditable ? handleOpenEditSketch : undefined}
+        editActionLabel="スケッチ編集"
       />
     </div>
   );

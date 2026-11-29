@@ -785,3 +785,111 @@ export function buildMangaPageSummaryForIllustration(
   });
   return lines.join('\n').slice(0, 1200);
 }
+
+// =========================================================================
+// Zoom & Viewport Fit Math (方式案① + Options 1 & 5)
+// =========================================================================
+
+export type MangaNameZoomMode = 'fit' | 'fit-width' | 'custom';
+export type MangaSpreadZoomMode = 'fit' | 'custom';
+
+export const MANGA_NAME_ZOOM_MIN = 0.25;
+export const MANGA_NAME_ZOOM_MAX = 3.0;
+export const MANGA_SPREAD_ZOOM_MAX = 2.0;
+
+export const MANGA_NAME_ZOOM_PRESETS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0] as const;
+export const MANGA_SPREAD_ZOOM_PRESETS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] as const;
+
+export function clampMangaNameZoom(
+  scale: number,
+  maxScale = MANGA_NAME_ZOOM_MAX
+): number {
+  if (!Number.isFinite(scale) || scale <= 0) return 1.0;
+  return Math.max(MANGA_NAME_ZOOM_MIN, Math.min(maxScale, scale));
+}
+
+/**
+ * Computes the scale so the entire B5 page (708x1000) fits cleanly inside the stage viewport.
+ */
+export function computeMangaNameFitScale(
+  viewportWidth: number,
+  viewportHeight: number,
+  paddingX = 40,
+  paddingY = 52
+): number {
+  if (viewportWidth <= 0 || viewportHeight <= 0) return 0.65;
+  const availW = Math.max(120, viewportWidth - paddingX);
+  const availH = Math.max(160, viewportHeight - paddingY);
+  const raw = Math.min(availW / MANGA_NAME_CANVAS_WIDTH, availH / MANGA_NAME_CANVAS_HEIGHT);
+  return clampMangaNameZoom(raw);
+}
+
+/**
+ * Computes the scale so the B5 page width fills the stage viewport width cleanly.
+ */
+export function computeMangaNameFitWidthScale(
+  viewportWidth: number,
+  paddingX = 44
+): number {
+  if (viewportWidth <= 0) return 0.85;
+  const availW = Math.max(160, viewportWidth - paddingX);
+  return clampMangaNameZoom(availW / MANGA_NAME_CANVAS_WIDTH);
+}
+
+/**
+ * Computes the scale so a 2-page spread fits cleanly inside the spread reader viewport.
+ */
+export function computeMangaSpreadFitScale(
+  viewportWidth: number,
+  viewportHeight: number,
+  gapPx = 8,
+  paddingX = 48,
+  paddingY = 76
+): number {
+  if (viewportWidth <= 0 || viewportHeight <= 0) return 0.55;
+  const availW = Math.max(240, viewportWidth - paddingX - gapPx);
+  const availH = Math.max(180, viewportHeight - paddingY);
+  const raw = Math.min(
+    availW / (MANGA_NAME_CANVAS_WIDTH * 2),
+    availH / MANGA_NAME_CANVAS_HEIGHT
+  );
+  return clampMangaNameZoom(raw, MANGA_SPREAD_ZOOM_MAX);
+}
+
+/**
+ * Steps smoothly to the next preset above (+1) or below (-1) the current effective scale.
+ */
+export function stepMangaNameZoom(
+  currentEffectiveScale: number,
+  direction: 1 | -1,
+  presets: readonly number[] = MANGA_NAME_ZOOM_PRESETS
+): number {
+  const eps = 0.025;
+  if (direction === 1) {
+    const next = presets.find((p) => p > currentEffectiveScale + eps);
+    return next ?? presets[presets.length - 1];
+  }
+  for (let i = presets.length - 1; i >= 0; i -= 1) {
+    if (presets[i] < currentEffectiveScale - eps) {
+      return presets[i];
+    }
+  }
+  return presets[0];
+}
+
+/**
+ * Option 5: Proportional vertical speech bubble font & padding scaling matching 708x1000 PNG export.
+ */
+export function computeScaledBubbleStyle(
+  baseFontSize: number | undefined,
+  effectiveScale: number
+): { fontPx: number; padX: number; padY: number } {
+  const safeScale = Math.max(0.2, effectiveScale);
+  const base = baseFontSize ?? 16;
+  return {
+    fontPx: Math.max(7, Math.round(base * safeScale)),
+    padX: Math.max(4, Math.round(9 * safeScale)),
+    padY: Math.max(4, Math.round(11 * safeScale)),
+  };
+}
+

@@ -10,10 +10,12 @@ import {
   ExternalLink,
   FileImage,
   Grid,
+  Hand,
   Highlighter,
   Image as ImageIcon,
   ImagePlus,
   Layers,
+  Maximize2,
   MessageCircle,
   Minus,
   Move,
@@ -24,6 +26,8 @@ import {
   Trash2,
   Undo2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import type {
   ActiveMode,
@@ -51,17 +55,45 @@ import {
   MANGA_NAME_CANVAS_HEIGHT,
   MANGA_NAME_CANVAS_WIDTH,
   MANGA_NAME_GUIDE_TEMPLATES,
+  MANGA_NAME_ZOOM_MAX,
+  MANGA_NAME_ZOOM_PRESETS,
+  MANGA_SPREAD_ZOOM_MAX,
+  MANGA_SPREAD_ZOOM_PRESETS,
   buildAutoBubblePlacements,
   buildMangaPageSummaryForIllustration,
+  clampMangaNameZoom,
   composeMangaNamePageDataUrl,
+  computeMangaNameFitScale,
+  computeMangaNameFitWidthScale,
+  computeMangaSpreadFitScale,
+  computeScaledBubbleStyle,
   downloadMangaNameContactSheetPng,
   downloadMangaNamePagePng,
   drawMangaNameGuideOverlay,
   getMangaNameForPage,
+  stepMangaNameZoom,
   upsertMangaNameForPage,
+  type MangaNameZoomMode,
+  type MangaSpreadZoomMode,
 } from '../utils/mangaNameUtils';
 import { compressImageFileToDataUrl, filterReferenceImagesForMode } from '../utils/imageUtils';
 import { getVisibleIllustrationImages } from '../utils/illustrationUtils';
+import {
+  clampMarkerOpacity,
+  clearCanvas2D,
+  commitOverlayStrokeToMain,
+  DEFAULT_MANGA_TONE_OPACITY,
+  drawIncrementalSmoothSegment,
+  ERASER_WIDTH_MULTIPLIER,
+  finalizeIncrementalSmoothStroke,
+  MARKER_OPACITY_MAX,
+  MARKER_OPACITY_MIN,
+  MARKER_WIDTH_MULTIPLIER,
+  renderOverlayMarkerStroke,
+  resolveSnappedLineEnd,
+  shouldAppendStrokePoint,
+  type StrokePoint,
+} from '../utils/canvasStrokeEngine';
 
 export interface MangaNameRegisterPagePayload {
   pageIndex: number;
@@ -103,7 +135,55 @@ interface MangaNameStudioProps {
 }
 
 type StudioMode = 'draw' | 'spread';
-type DrawTool = 'pen' | 'marker' | 'line' | 'eraser';
+type DrawTool = 'pen' | 'marker' | 'line' | 'eraser' | 'hand';
+
+const ZOOM_SESSION_STORAGE_KEY = 'foliocraft_manga_name_zoom_v1';
+
+interface PersistedZoomState {
+  drawZoomMode: MangaNameZoomMode;
+  drawCustomZoom: number;
+  spreadZoomMode: MangaSpreadZoomMode;
+  spreadCustomZoom: number;
+}
+
+function loadPersistedZoomState(): PersistedZoomState {
+  const fallback: PersistedZoomState = {
+    drawZoomMode: 'fit',
+    drawCustomZoom: 1.0,
+    spreadZoomMode: 'fit',
+    spreadCustomZoom: 1.0,
+  };
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const raw = window.sessionStorage.getItem(ZOOM_SESSION_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<PersistedZoomState>;
+    const drawZoomMode: MangaNameZoomMode =
+      parsed.drawZoomMode === 'fit' ||
+      parsed.drawZoomMode === 'fit-width' ||
+      parsed.drawZoomMode === 'custom'
+        ? parsed.drawZoomMode
+        : 'fit';
+    const spreadZoomMode: MangaSpreadZoomMode =
+      parsed.spreadZoomMode === 'fit' || parsed.spreadZoomMode === 'custom'
+        ? parsed.spreadZoomMode
+        : 'fit';
+    return {
+      drawZoomMode,
+      drawCustomZoom:
+        typeof parsed.drawCustomZoom === 'number'
+          ? clampMangaNameZoom(parsed.drawCustomZoom)
+          : 1.0,
+      spreadZoomMode,
+      spreadCustomZoom:
+        typeof parsed.spreadCustomZoom === 'number'
+          ? clampMangaNameZoom(parsed.spreadCustomZoom, MANGA_SPREAD_ZOOM_MAX)
+          : 1.0,
+    };
+  } catch {
+    return fallback;
+  }
+}
 
 interface UnderlayItem {
   id: string;
@@ -163,6 +243,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
   const [tool, setTool] = useState<DrawTool>('pen');
   const [penColor, setPenColor] = useState<string>(PEN_COLORS[0].value);
   const [brushSize, setBrushSize] = useState<number>(BRUSH_SIZES[1].px);
+  const [markerOpacity, setMarkerOpacity] = useState<number>(DEFAULT_MANGA_TONE_OPACITY);
   const [showGuide, setShowGuide] = useState<boolean>(true);
   const [showBubbles, setShowBubbles] = useState<boolean>(true);
   const [bubbleMoveMode, setBubbleMoveMode] = useState<boolean>(false);
@@ -187,28 +268,285 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
   const [isDraggingExternalImage, setIsDraggingExternalImage] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  // Canvas refs
+  // Zoom & Pan state (方式案① + Options 1-4)
+  const initialZoomState = useMemo(() => loadPersistedZoomState(), []);
+  const [drawZoomMode, setDrawZoomMode] = useState<MangaNameZoomMode>(
+    initialZoomState.drawZoomMode
+  );
+  const [drawCustomZoom, setDrawCustomZoom] = useState<number>(
+    initialZoomState.drawCustomZoom
+  );
+  const [spreadZoomMode, setSpreadZoomMode] = useState<MangaSpreadZoomMode>(
+    initialZoomState.spreadZoomMode
+  );
+  const [spreadCustomZoom, setSpreadCustomZoom] = useState<number>(
+    initialZoomState.spreadCustomZoom
+  );
+  const [drawViewportSize, setDrawViewportSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
+  const [spreadViewportSize, setSpreadViewportSize] = useState<{
+    width: number;
+    height: number;
+  }>({ width: 0, height: 0 });
+  const [showDrawZoomMenu, setShowDrawZoomMenu] = useState<boolean>(false);
+  const [showSpreadZoomMenu, setShowSpreadZoomMenu] = useState<boolean>(false);
+  const [isSpacePanning, setIsSpacePanning] = useState<boolean>(false);
+  const [isPanningDrag, setIsPanningDrag] = useState<boolean>(false);
+
+  // Canvas & viewport refs
   const drawCanvasRef = useRef<HTMLCanvasElement>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const guideCanvasRef = useRef<HTMLCanvasElement>(null);
   const canvasStageRef = useRef<HTMLDivElement>(null);
+  const drawViewportRef = useRef<HTMLDivElement>(null);
+  const spreadViewportRef = useRef<HTMLDivElement>(null);
   const imageUploadInputRef = useRef<HTMLInputElement>(null);
   const registerMenuRef = useRef<HTMLDivElement>(null);
   const exportMenuRef = useRef<HTMLDivElement>(null);
   const underlayMenuRef = useRef<HTMLDivElement>(null);
+  const drawZoomMenuRef = useRef<HTMLDivElement>(null);
+  const spreadZoomMenuRef = useRef<HTMLDivElement>(null);
 
-  // Stroke / Undo refs
-  const isDrawingRef = useRef<boolean>(false);
-  const lastPointRef = useRef<{ x: number; y: number } | null>(null);
-  const lineStartRef = useRef<{ x: number; y: number } | null>(null);
+  // Stroke / Undo / Pan refs
+  const activeStrokeRef = useRef<{
+    pointerId: number;
+    tool: Exclude<DrawTool, 'hand'>;
+    color: string;
+    lineWidth: number;
+    opacity: number;
+    points: StrokePoint[];
+    lineStart: StrokePoint | null;
+    lastLineEnd: StrokePoint | null;
+  } | null>(null);
   const undoStackRef = useRef<ImageData[]>([]);
   const lastLoadedDataUrlRef = useRef<string | null>(null);
+  const panStateRef = useRef<{
+    viewport: HTMLDivElement;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startScrollLeft: number;
+    startScrollTop: number;
+  } | null>(null);
   const draggingBubbleRef = useRef<{
     id: string;
     panelIndex: number;
     speechIndex: number;
     pointerId: number;
   } | null>(null);
+
+  // Persist zoom state in sessionStorage (Option 4)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const payload: PersistedZoomState = {
+        drawZoomMode,
+        drawCustomZoom,
+        spreadZoomMode,
+        spreadCustomZoom,
+      };
+      window.sessionStorage.setItem(ZOOM_SESSION_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [drawZoomMode, drawCustomZoom, spreadZoomMode, spreadCustomZoom]);
+
+  // Measure viewports via ResizeObserver for accurate auto-fit (方式案①)
+  useEffect(() => {
+    const el = studioMode === 'draw' ? drawViewportRef.current : spreadViewportRef.current;
+    if (!el) return;
+
+    const updateSize = () => {
+      const next = { width: el.clientWidth, height: el.clientHeight };
+      if (studioMode === 'draw') {
+        setDrawViewportSize((prev) =>
+          prev.width === next.width && prev.height === next.height ? prev : next
+        );
+      } else {
+        setSpreadViewportSize((prev) =>
+          prev.width === next.width && prev.height === next.height ? prev : next
+        );
+      }
+    };
+
+    updateSize();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', updateSize);
+      return () => window.removeEventListener('resize', updateSize);
+    }
+
+    const observer = new ResizeObserver(() => updateSize());
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [studioMode]);
+
+  const drawEffectiveScale = useMemo(() => {
+    if (drawZoomMode === 'fit') {
+      return computeMangaNameFitScale(drawViewportSize.width, drawViewportSize.height);
+    }
+    if (drawZoomMode === 'fit-width') {
+      return computeMangaNameFitWidthScale(drawViewportSize.width);
+    }
+    return clampMangaNameZoom(drawCustomZoom, MANGA_NAME_ZOOM_MAX);
+  }, [drawZoomMode, drawCustomZoom, drawViewportSize.width, drawViewportSize.height]);
+
+  const spreadEffectiveScale = useMemo(() => {
+    if (spreadZoomMode === 'fit') {
+      return computeMangaSpreadFitScale(spreadViewportSize.width, spreadViewportSize.height);
+    }
+    return clampMangaNameZoom(spreadCustomZoom, MANGA_SPREAD_ZOOM_MAX);
+  }, [spreadZoomMode, spreadCustomZoom, spreadViewportSize.width, spreadViewportSize.height]);
+
+  const drawZoomPercent = Math.round(drawEffectiveScale * 100);
+  const spreadZoomPercent = Math.round(spreadEffectiveScale * 100);
+  const paperWidthPx = Math.round(MANGA_NAME_CANVAS_WIDTH * drawEffectiveScale);
+  const paperHeightPx = Math.round(MANGA_NAME_CANVAS_HEIGHT * drawEffectiveScale);
+  const spreadPageWidthPx = Math.round(MANGA_NAME_CANVAS_WIDTH * spreadEffectiveScale);
+  const spreadPageHeightPx = Math.round(MANGA_NAME_CANVAS_HEIGHT * spreadEffectiveScale);
+
+  const isHandPanActive = studioMode === 'draw' && (tool === 'hand' || isSpacePanning);
+
+  const applyDrawCustomZoom = useCallback(
+    (nextScale: number, anchorClient?: { x: number; y: number }) => {
+      const clamped = clampMangaNameZoom(nextScale, MANGA_NAME_ZOOM_MAX);
+      const vp = drawViewportRef.current;
+      const prevScale = drawEffectiveScale;
+
+      if (vp && anchorClient && prevScale > 0) {
+        const rect = vp.getBoundingClientRect();
+        const offsetX = anchorClient.x - rect.left;
+        const offsetY = anchorClient.y - rect.top;
+        const contentX = vp.scrollLeft + offsetX;
+        const contentY = vp.scrollTop + offsetY;
+        const ratio = clamped / prevScale;
+        setDrawZoomMode('custom');
+        setDrawCustomZoom(clamped);
+        requestAnimationFrame(() => {
+          vp.scrollLeft = Math.max(0, contentX * ratio - offsetX);
+          vp.scrollTop = Math.max(0, contentY * ratio - offsetY);
+        });
+      } else {
+        setDrawZoomMode('custom');
+        setDrawCustomZoom(clamped);
+      }
+    },
+    [drawEffectiveScale]
+  );
+
+  const applySpreadCustomZoom = useCallback(
+    (nextScale: number, anchorClient?: { x: number; y: number }) => {
+      const clamped = clampMangaNameZoom(nextScale, MANGA_SPREAD_ZOOM_MAX);
+      const vp = spreadViewportRef.current;
+      const prevScale = spreadEffectiveScale;
+
+      if (vp && anchorClient && prevScale > 0) {
+        const rect = vp.getBoundingClientRect();
+        const offsetX = anchorClient.x - rect.left;
+        const offsetY = anchorClient.y - rect.top;
+        const contentX = vp.scrollLeft + offsetX;
+        const contentY = vp.scrollTop + offsetY;
+        const ratio = clamped / prevScale;
+        setSpreadZoomMode('custom');
+        setSpreadCustomZoom(clamped);
+        requestAnimationFrame(() => {
+          vp.scrollLeft = Math.max(0, contentX * ratio - offsetX);
+          vp.scrollTop = Math.max(0, contentY * ratio - offsetY);
+        });
+      } else {
+        setSpreadZoomMode('custom');
+        setSpreadCustomZoom(clamped);
+      }
+    },
+    [spreadEffectiveScale]
+  );
+
+  const handleStepDrawZoom = useCallback(
+    (dir: 1 | -1) => {
+      const next = stepMangaNameZoom(drawEffectiveScale, dir, MANGA_NAME_ZOOM_PRESETS);
+      applyDrawCustomZoom(next);
+    },
+    [drawEffectiveScale, applyDrawCustomZoom]
+  );
+
+  const handleStepSpreadZoom = useCallback(
+    (dir: 1 | -1) => {
+      const next = stepMangaNameZoom(spreadEffectiveScale, dir, MANGA_SPREAD_ZOOM_PRESETS);
+      applySpreadCustomZoom(next);
+    },
+    [spreadEffectiveScale, applySpreadCustomZoom]
+  );
+
+  // Option 3: Ctrl/Cmd + Wheel smooth cursor-anchored zoom on active viewport
+  useEffect(() => {
+    const vp = studioMode === 'draw' ? drawViewportRef.current : spreadViewportRef.current;
+    if (!vp) return;
+
+    const handleWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const dir: 1 | -1 = e.deltaY < 0 ? 1 : -1;
+      const factor = dir === 1 ? 1.15 : 1 / 1.15;
+      if (studioMode === 'draw') {
+        applyDrawCustomZoom(drawEffectiveScale * factor, { x: e.clientX, y: e.clientY });
+      } else {
+        applySpreadCustomZoom(spreadEffectiveScale * factor, { x: e.clientX, y: e.clientY });
+      }
+    };
+
+    vp.addEventListener('wheel', handleWheel, { passive: false });
+    return () => vp.removeEventListener('wheel', handleWheel);
+  }, [
+    studioMode,
+    drawEffectiveScale,
+    spreadEffectiveScale,
+    applyDrawCustomZoom,
+    applySpreadCustomZoom,
+  ]);
+
+  // Option 2: Viewport hand-pan pointer handlers (draw & spread)
+  const handleViewportPointerDown = (
+    e: React.PointerEvent<HTMLDivElement>,
+    allowPan: boolean
+  ) => {
+    // Allow pan via middle-mouse button anytime, or left-click when hand tool / Space pan is active
+    const isMiddleButton = e.button === 1;
+    const isPrimaryPan = e.button === 0 && allowPan;
+    if (!isMiddleButton && !isPrimaryPan) return;
+
+    const vp = e.currentTarget;
+    e.preventDefault();
+    vp.setPointerCapture(e.pointerId);
+    panStateRef.current = {
+      viewport: vp,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startScrollLeft: vp.scrollLeft,
+      startScrollTop: vp.scrollTop,
+    };
+    setIsPanningDrag(true);
+  };
+
+  const handleViewportPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const pan = panStateRef.current;
+    if (!pan || pan.pointerId !== e.pointerId) return;
+    const dx = e.clientX - pan.startX;
+    const dy = e.clientY - pan.startY;
+    pan.viewport.scrollLeft = pan.startScrollLeft - dx;
+    pan.viewport.scrollTop = pan.startScrollTop - dy;
+  };
+
+  const handleViewportPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const pan = panStateRef.current;
+    if (!pan || pan.pointerId !== e.pointerId) return;
+    if (pan.viewport.hasPointerCapture(e.pointerId)) {
+      pan.viewport.releasePointerCapture(e.pointerId);
+    }
+    panStateRef.current = null;
+    setIsPanningDrag(false);
+  };
 
   // Sync external jump requests (e.g., from Daiwari thumbnail or Idea promote)
   useEffect(() => {
@@ -227,7 +565,15 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
 
   // Close menus on outside click
   useEffect(() => {
-    if (!showRegisterMenu && !showExportMenu && !showUnderlayPicker) return;
+    if (
+      !showRegisterMenu &&
+      !showExportMenu &&
+      !showUnderlayPicker &&
+      !showDrawZoomMenu &&
+      !showSpreadZoomMenu
+    ) {
+      return;
+    }
     const handleOutside = (e: MouseEvent) => {
       const target = e.target as Node;
       if (showRegisterMenu && registerMenuRef.current && !registerMenuRef.current.contains(target)) {
@@ -239,10 +585,16 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
       if (showUnderlayPicker && underlayMenuRef.current && !underlayMenuRef.current.contains(target)) {
         setShowUnderlayPicker(false);
       }
+      if (showDrawZoomMenu && drawZoomMenuRef.current && !drawZoomMenuRef.current.contains(target)) {
+        setShowDrawZoomMenu(false);
+      }
+      if (showSpreadZoomMenu && spreadZoomMenuRef.current && !spreadZoomMenuRef.current.contains(target)) {
+        setShowSpreadZoomMenu(false);
+      }
     };
     document.addEventListener('mousedown', handleOutside);
     return () => document.removeEventListener('mousedown', handleOutside);
-  }, [showRegisterMenu, showExportMenu, showUnderlayPicker]);
+  }, [showRegisterMenu, showExportMenu, showUnderlayPicker, showDrawZoomMenu, showSpreadZoomMenu]);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -409,6 +761,8 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
     if (lastLoadedDataUrlRef.current === loadKey) return;
     lastLoadedDataUrlRef.current = loadKey;
 
+    activeStrokeRef.current = null;
+    clearCanvas2D(previewCanvasRef.current);
     undoStackRef.current = [];
     setUndoCount(0);
     setConfirmClear(false);
@@ -470,6 +824,8 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
   }, []);
 
   const handleUndo = useCallback(() => {
+    activeStrokeRef.current = null;
+    clearCanvas2D(previewCanvasRef.current);
     const canvas = drawCanvasRef.current;
     if (!canvas || undoStackRef.current.length === 0) return;
     const ctx = canvas.getContext('2d');
@@ -482,6 +838,8 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
   }, [persistCanvasToScene]);
 
   const handleClearCanvas = () => {
+    activeStrokeRef.current = null;
+    clearCanvas2D(previewCanvasRef.current);
     const canvas = drawCanvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -589,6 +947,44 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
         return;
       }
 
+      // Option 2: Hold Space for temporary hand-pan mode (ignore while actively drawing)
+      if (e.code === 'Space' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (activeStrokeRef.current) return;
+        e.preventDefault();
+        if (!e.repeat) {
+          setIsSpacePanning(true);
+        }
+        return;
+      }
+
+      // Option 3: Zoom shortcuts (Ctrl/Cmd + 0 / 1 / + / -)
+      if (e.ctrlKey || e.metaKey) {
+        if (e.key === '0') {
+          e.preventDefault();
+          if (studioMode === 'draw') setDrawZoomMode('fit');
+          else setSpreadZoomMode('fit');
+          return;
+        }
+        if (e.key === '1') {
+          e.preventDefault();
+          if (studioMode === 'draw') applyDrawCustomZoom(1.0);
+          else applySpreadCustomZoom(1.0);
+          return;
+        }
+        if (e.key === '+' || e.key === '=' || e.key === ';') {
+          e.preventDefault();
+          if (studioMode === 'draw') handleStepDrawZoom(1);
+          else handleStepSpreadZoom(1);
+          return;
+        }
+        if (e.key === '-' || e.key === '_') {
+          e.preventDefault();
+          if (studioMode === 'draw') handleStepDrawZoom(-1);
+          else handleStepSpreadZoom(-1);
+          return;
+        }
+      }
+
       if (studioMode === 'spread') {
         if (e.key === 'ArrowLeft') {
           e.preventDefault();
@@ -609,6 +1005,21 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
       }
     };
 
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        setIsSpacePanning(false);
+      }
+    };
+
+    const handleWindowBlur = () => {
+      setIsSpacePanning(false);
+      panStateRef.current = null;
+      setIsPanningDrag(false);
+      if (activeStrokeRef.current) {
+        finalizeActiveCanvasStroke();
+      }
+    };
+
     const handlePaste = (e: ClipboardEvent) => {
       if (studioMode !== 'draw') return;
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -622,152 +1033,203 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
     };
 
     window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', handleWindowBlur);
     window.addEventListener('paste', handlePaste);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', handleWindowBlur);
       window.removeEventListener('paste', handlePaste);
     };
-  }, [studioMode, binding, spreads.length, handleUndo, handleImportImageFile]);
+  }, [
+    studioMode,
+    binding,
+    spreads.length,
+    handleUndo,
+    handleImportImageFile,
+    applyDrawCustomZoom,
+    applySpreadCustomZoom,
+    handleStepDrawZoom,
+    handleStepSpreadZoom,
+  ]);
 
-  // Pointer drawing handlers
-  const getCanvasPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  // Pointer drawing handlers (shared smooth Bézier engine + isolated temporary marker layer)
+  const getCanvasPoint = (e: React.PointerEvent<HTMLCanvasElement>): StrokePoint => {
     const canvas = drawCanvasRef.current;
     if (!canvas) return { x: 0, y: 0 };
     const rect = canvas.getBoundingClientRect();
     return {
-      x: ((e.clientX - rect.left) / rect.width) * MANGA_NAME_CANVAS_WIDTH,
-      y: ((e.clientY - rect.top) / rect.height) * MANGA_NAME_CANVAS_HEIGHT,
+      x: ((e.clientX - rect.left) / Math.max(1, rect.width)) * MANGA_NAME_CANVAS_WIDTH,
+      y: ((e.clientY - rect.top) / Math.max(1, rect.height)) * MANGA_NAME_CANVAS_HEIGHT,
     };
   };
 
+  const finalizeActiveCanvasStroke = (e?: React.PointerEvent<HTMLCanvasElement>) => {
+    const stroke = activeStrokeRef.current;
+    if (!stroke) return;
+    if (e && e.pointerId !== stroke.pointerId) return;
+
+    activeStrokeRef.current = null;
+    if (e) {
+      try {
+        if (drawCanvasRef.current?.hasPointerCapture?.(e.pointerId)) {
+          drawCanvasRef.current.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore if pointer capture already released
+      }
+    }
+
+    if (stroke.tool === 'line' && stroke.lineStart) {
+      const target = e
+        ? resolveSnappedLineEnd(stroke.lineStart, getCanvasPoint(e), e.shiftKey)
+        : (stroke.lastLineEnd ?? stroke.lineStart);
+      clearCanvas2D(previewCanvasRef.current);
+
+      const ctx = drawCanvasRef.current?.getContext('2d');
+      if (ctx) {
+        ctx.save();
+        ctx.strokeStyle = stroke.color;
+        ctx.lineWidth = stroke.lineWidth;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(stroke.lineStart.x, stroke.lineStart.y);
+        ctx.lineTo(target.x, target.y);
+        ctx.stroke();
+        ctx.restore();
+      }
+    } else if (stroke.tool === 'marker') {
+      commitOverlayStrokeToMain(
+        drawCanvasRef.current,
+        previewCanvasRef.current,
+        stroke.opacity,
+        true
+      );
+    } else {
+      const ctx = drawCanvasRef.current?.getContext('2d');
+      if (ctx) {
+        finalizeIncrementalSmoothStroke(ctx, stroke.points, {
+          color: stroke.color,
+          lineWidth: stroke.lineWidth,
+          compositeOperation: stroke.tool === 'eraser' ? 'destination-out' : 'source-over',
+          alpha: 1,
+        });
+      }
+    }
+
+    persistCanvasToScene();
+  };
+
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (bubbleMoveMode) return;
-    if (e.button !== 0) return;
+    if (bubbleMoveMode || isHandPanActive || tool === 'hand') return;
+    if (e.button !== 0 || activeStrokeRef.current) return;
     const canvas = drawCanvasRef.current;
     if (!canvas) return;
-    canvas.setPointerCapture(e.pointerId);
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture error on synthetic events
+    }
+
     const pt = getCanvasPoint(e);
     pushUndoSnapshot();
-    isDrawingRef.current = true;
-    lastPointRef.current = pt;
+
+    const lineWidth =
+      tool === 'eraser'
+        ? brushSize * ERASER_WIDTH_MULTIPLIER
+        : tool === 'marker'
+          ? brushSize * MARKER_WIDTH_MULTIPLIER
+          : brushSize;
+    const strokeColor = tool === 'eraser' ? '#000000' : penColor;
+    const opacity = clampMarkerOpacity(markerOpacity);
+
+    activeStrokeRef.current = {
+      pointerId: e.pointerId,
+      tool,
+      color: strokeColor,
+      lineWidth,
+      opacity,
+      points: [pt],
+      lineStart: tool === 'line' ? pt : null,
+      lastLineEnd: tool === 'line' ? pt : null,
+    };
 
     if (tool === 'line') {
-      lineStartRef.current = pt;
+      return;
+    }
+
+    if (tool === 'marker') {
+      renderOverlayMarkerStroke(previewCanvasRef.current, [pt], {
+        color: strokeColor,
+        lineWidth,
+      });
       return;
     }
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    ctx.save();
-    if (tool === 'eraser') {
-      ctx.globalCompositeOperation = 'destination-out';
-      ctx.fillStyle = '#000000';
-      ctx.beginPath();
-      ctx.arc(pt.x, pt.y, (brushSize * 3.2) / 2, 0, Math.PI * 2);
-      ctx.fill();
-    } else {
-      ctx.globalCompositeOperation = 'source-over';
-      ctx.globalAlpha = tool === 'marker' ? 0.28 : 1;
-      ctx.fillStyle = penColor;
-      const radius = (tool === 'marker' ? brushSize * 2.4 : brushSize) / 2;
-      ctx.beginPath();
-      ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.restore();
+    drawIncrementalSmoothSegment(ctx, [pt], {
+      color: strokeColor,
+      lineWidth,
+      compositeOperation: tool === 'eraser' ? 'destination-out' : 'source-over',
+      alpha: 1,
+    });
   };
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!isDrawingRef.current || bubbleMoveMode) return;
+    const stroke = activeStrokeRef.current;
+    if (!stroke || stroke.pointerId !== e.pointerId || bubbleMoveMode) return;
+    if (e.pointerType === 'mouse' && e.buttons === 0) {
+      finalizeActiveCanvasStroke(e);
+      return;
+    }
+
     const pt = getCanvasPoint(e);
 
-    if (tool === 'line' && lineStartRef.current) {
+    if (stroke.tool === 'line' && stroke.lineStart) {
       const pCanvas = previewCanvasRef.current;
       const pCtx = pCanvas?.getContext('2d');
       if (pCtx) {
         pCtx.clearRect(0, 0, MANGA_NAME_CANVAS_WIDTH, MANGA_NAME_CANVAS_HEIGHT);
-        let targetX = pt.x;
-        let targetY = pt.y;
-        // Shift snaps to horizontal/vertical straight line
-        if (e.shiftKey) {
-          const dx = Math.abs(pt.x - lineStartRef.current.x);
-          const dy = Math.abs(pt.y - lineStartRef.current.y);
-          if (dx >= dy) targetY = lineStartRef.current.y;
-          else targetX = lineStartRef.current.x;
-        }
+        const target = resolveSnappedLineEnd(stroke.lineStart, pt, e.shiftKey);
+        stroke.lastLineEnd = target;
         pCtx.save();
-        pCtx.strokeStyle = penColor;
-        pCtx.lineWidth = brushSize;
+        pCtx.strokeStyle = stroke.color;
+        pCtx.lineWidth = stroke.lineWidth;
         pCtx.lineCap = 'round';
         pCtx.beginPath();
-        pCtx.moveTo(lineStartRef.current.x, lineStartRef.current.y);
-        pCtx.lineTo(targetX, targetY);
+        pCtx.moveTo(stroke.lineStart.x, stroke.lineStart.y);
+        pCtx.lineTo(target.x, target.y);
         pCtx.stroke();
         pCtx.restore();
       }
-      lastPointRef.current = pt;
       return;
     }
 
-    const canvas = drawCanvasRef.current;
-    const ctx = canvas?.getContext('2d');
-    if (!ctx || !lastPointRef.current) return;
+    if (!shouldAppendStrokePoint(stroke.points, pt)) return;
+    stroke.points.push(pt);
 
-    ctx.save();
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    if (tool === 'eraser') {
-      ctx.globalCompositeOperation = 'destination-out';
-      ctx.strokeStyle = '#000000';
-      ctx.lineWidth = brushSize * 3.2;
-    } else {
-      ctx.globalCompositeOperation = 'source-over';
-      ctx.globalAlpha = tool === 'marker' ? 0.28 : 1;
-      ctx.strokeStyle = penColor;
-      ctx.lineWidth = tool === 'marker' ? brushSize * 2.4 : brushSize;
+    if (stroke.tool === 'marker') {
+      renderOverlayMarkerStroke(previewCanvasRef.current, stroke.points, {
+        color: stroke.color,
+        lineWidth: stroke.lineWidth,
+      });
+      return;
     }
-    ctx.beginPath();
-    ctx.moveTo(lastPointRef.current.x, lastPointRef.current.y);
-    ctx.lineTo(pt.x, pt.y);
-    ctx.stroke();
-    ctx.restore();
-    lastPointRef.current = pt;
+
+    const ctx = drawCanvasRef.current?.getContext('2d');
+    if (!ctx) return;
+    drawIncrementalSmoothSegment(ctx, stroke.points, {
+      color: stroke.color,
+      lineWidth: stroke.lineWidth,
+      compositeOperation: stroke.tool === 'eraser' ? 'destination-out' : 'source-over',
+      alpha: 1,
+    });
   };
 
   const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!isDrawingRef.current) return;
-    isDrawingRef.current = false;
-
-    if (tool === 'line' && lineStartRef.current) {
-      const pt = getCanvasPoint(e);
-      let targetX = pt.x;
-      let targetY = pt.y;
-      if (e.shiftKey) {
-        const dx = Math.abs(pt.x - lineStartRef.current.x);
-        const dy = Math.abs(pt.y - lineStartRef.current.y);
-        if (dx >= dy) targetY = lineStartRef.current.y;
-        else targetX = lineStartRef.current.x;
-      }
-      const pCtx = previewCanvasRef.current?.getContext('2d');
-      pCtx?.clearRect(0, 0, MANGA_NAME_CANVAS_WIDTH, MANGA_NAME_CANVAS_HEIGHT);
-
-      const ctx = drawCanvasRef.current?.getContext('2d');
-      if (ctx) {
-        ctx.save();
-        ctx.strokeStyle = penColor;
-        ctx.lineWidth = brushSize;
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.moveTo(lineStartRef.current.x, lineStartRef.current.y);
-        ctx.lineTo(targetX, targetY);
-        ctx.stroke();
-        ctx.restore();
-      }
-      lineStartRef.current = null;
-    }
-
-    lastPointRef.current = null;
-    persistCanvasToScene();
+    finalizeActiveCanvasStroke(e);
   };
 
   // Option 3: Draggable speech bubble handlers
@@ -962,11 +1424,12 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
     }
   };
 
-  // Helper to render vertical Japanese speech bubble overlays on any B5 page container
+  // Helper to render vertical Japanese speech bubble overlays on any B5 page container (Option 5 proportional scaling)
   const renderSpeechBubbleLayer = (
     page: MangaPage,
     bubbles: MangaNameBubblePlacement[],
-    interactive: boolean
+    interactive: boolean,
+    effectiveScale: number
   ) => {
     return (
       <div
@@ -987,7 +1450,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
           if (!compiled) return null;
 
           const isSelected = interactive && selectedBubbleId === bubble.id;
-          const fontPx = Math.round((bubble.fontSize ?? 16) * 0.72);
+          const scaled = computeScaledBubbleStyle(bubble.fontSize, effectiveScale);
           const bubbleStyleClass =
             speech.type === 'narration'
               ? 'rounded-xs border border-slate-700 bg-white/95'
@@ -1009,7 +1472,11 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                 left: `${bubble.x * 100}%`,
                 top: `${bubble.y * 100}%`,
                 transform: 'translate(-50%, -50%)',
-                fontSize: `${fontPx}px`,
+                fontSize: `${scaled.fontPx}px`,
+                paddingLeft: `${scaled.padX}px`,
+                paddingRight: `${scaled.padX}px`,
+                paddingTop: `${scaled.padY}px`,
+                paddingBottom: `${scaled.padY}px`,
                 writingMode: 'vertical-rl',
                 textOrientation: 'upright',
               }}
@@ -1018,7 +1485,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                   ? 'ドラッグでフキダシ位置を移動'
                   : `${speech.speaker ? `${speech.speaker}: ` : ''}${compiled}`
               }
-              className={`absolute max-h-[44%] select-none px-2 py-2 leading-tight text-slate-900 shadow-2xs transition-shadow ${bubbleStyleClass} ${
+              className={`absolute max-h-[44%] select-none leading-tight text-slate-900 shadow-2xs transition-shadow ${bubbleStyleClass} ${
                 interactive ? 'cursor-grab active:cursor-grabbing' : ''
               } ${
                 isSelected
@@ -1331,7 +1798,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                   </select>
                 </div>
 
-                {/* Drawing Tools */}
+                {/* Drawing Tools + Option 2 Hand Pan Tool */}
                 <div className="inline-flex items-center rounded border border-slate-200 bg-slate-50 p-0.5">
                   {(
                     [
@@ -1339,10 +1806,14 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                       { id: 'marker', label: 'トーン', icon: Highlighter },
                       { id: 'line', label: '枠線', icon: Minus },
                       { id: 'eraser', label: '消ゴム', icon: Eraser },
+                      { id: 'hand', label: '移動', icon: Hand },
                     ] as const
                   ).map((item) => {
                     const Icon = item.icon;
-                    const active = !bubbleMoveMode && tool === item.id;
+                    const active =
+                      item.id === 'hand'
+                        ? isHandPanActive && !bubbleMoveMode
+                        : !bubbleMoveMode && !isSpacePanning && tool === item.id;
                     return (
                       <button
                         key={item.id}
@@ -1354,7 +1825,9 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                         title={
                           item.id === 'line'
                             ? '直線（コマ枠線・Shiftで水平/垂直スナップ）'
-                            : item.label
+                            : item.id === 'hand'
+                              ? '手のひら（ドラッグで表示位置を移動・Space長押しでも一時切替）'
+                              : item.label
                         }
                         className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
                           active
@@ -1378,11 +1851,11 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                       title={c.label}
                       onClick={() => {
                         setBubbleMoveMode(false);
-                        if (tool === 'eraser') setTool('pen');
+                        if (tool === 'eraser' || tool === 'hand') setTool('pen');
                         setPenColor(c.value);
                       }}
                       className={`h-4 w-4 rounded-full border transition-transform ${
-                        penColor === c.value && tool !== 'eraser' && !bubbleMoveMode
+                        penColor === c.value && tool !== 'eraser' && tool !== 'hand' && !bubbleMoveMode
                           ? 'scale-110 ring-2 ring-slate-400 ring-offset-1 border-white'
                           : 'border-slate-300 hover:scale-105'
                       }`}
@@ -1408,6 +1881,31 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                     </button>
                   ))}
                 </div>
+
+                {/* Option 2: Tone Opacity Control */}
+                {tool === 'marker' && (
+                  <label
+                    title="トーンの濃さ（不透明度 10%〜60%）"
+                    className="inline-flex items-center gap-1.5 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] text-slate-600 whitespace-nowrap"
+                  >
+                    <span>濃さ</span>
+                    <input
+                      type="range"
+                      min={Math.round(MARKER_OPACITY_MIN * 100)}
+                      max={Math.round(MARKER_OPACITY_MAX * 100)}
+                      step={1}
+                      value={Math.round(markerOpacity * 100)}
+                      onChange={(e) =>
+                        setMarkerOpacity(clampMarkerOpacity(Number(e.target.value) / 100))
+                      }
+                      aria-label="トーンの濃さ"
+                      className="w-16 accent-slate-800"
+                    />
+                    <span className="font-code w-7 text-right font-medium text-slate-800 tabular-nums">
+                      {Math.round(markerOpacity * 100)}%
+                    </span>
+                  </label>
+                )}
 
                 {/* Undo & Clear */}
                 <button
@@ -1733,8 +2231,171 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
               </div>
             )}
 
-            {/* Drafting Board Stage */}
+            {/* 配置案A（固定サブバー配置）: Page Caption + Zoom Controls (方式案① + Options 2-4) */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/90 bg-slate-50/95 px-3 py-1.5 text-[11px] text-slate-600">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="font-code font-bold text-slate-900 whitespace-nowrap">
+                  P{currentPageNumber}
+                </span>
+                <span className="text-slate-300" aria-hidden="true">·</span>
+                <span
+                  className={`whitespace-nowrap ${
+                    currentSideInfo.isTurnPage ? 'font-semibold text-amber-700' : 'text-slate-500'
+                  }`}
+                >
+                  {currentSideInfo.shortLabel}
+                </span>
+                <div className="inline-flex items-center gap-1 ml-1">
+                  <button
+                    type="button"
+                    disabled={activePageIndex === 0}
+                    onClick={() => setActivePageIndex((i) => Math.max(0, i - 1))}
+                    className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-35 whitespace-nowrap"
+                  >
+                    前P
+                  </button>
+                  <button
+                    type="button"
+                    disabled={activePageIndex >= pages.length - 1}
+                    onClick={() => setActivePageIndex((i) => Math.min(pages.length - 1, i + 1))}
+                    className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-35 whitespace-nowrap"
+                  >
+                    次P
+                  </button>
+                </div>
+              </div>
+
+              {/* Zoom Controls */}
+              <div className="flex items-center gap-1.5 shrink-0">
+                <div className="inline-flex items-center rounded border border-slate-200 bg-white">
+                  <button
+                    type="button"
+                    disabled={drawEffectiveScale <= MANGA_NAME_ZOOM_PRESETS[0] - 0.01 && drawZoomMode === 'custom'}
+                    onClick={() => handleStepDrawZoom(-1)}
+                    title="縮小 (Ctrl/⌘ + -)"
+                    aria-label="縮小"
+                    className="rounded-l px-1.5 py-1 text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-35"
+                  >
+                    <ZoomOut className="h-3.5 w-3.5" />
+                  </button>
+
+                  <div ref={drawZoomMenuRef} className="relative border-x border-slate-200">
+                    <button
+                      type="button"
+                      onClick={() => setShowDrawZoomMenu((v) => !v)}
+                      title="表示倍率を選択（Ctrl/⌘+ホイールでも拡大縮小可）"
+                      className="inline-flex items-center gap-1 px-2 py-1 font-code text-[11px] font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap tabular-nums"
+                    >
+                      <span>
+                        {drawZoomMode === 'fit'
+                          ? `全体 ${drawZoomPercent}%`
+                          : drawZoomMode === 'fit-width'
+                            ? `幅合わせ ${drawZoomPercent}%`
+                            : `${drawZoomPercent}%`}
+                      </span>
+                      <ChevronDown className="h-3 w-3 text-slate-400" />
+                    </button>
+
+                    {showDrawZoomMenu && (
+                      <div className="absolute right-0 z-40 mt-1 w-48 rounded-lg border border-slate-200 bg-white p-1 shadow-xl">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDrawZoomMode('fit');
+                            setShowDrawZoomMenu(false);
+                          }}
+                          className={`flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left text-xs ${
+                            drawZoomMode === 'fit'
+                              ? 'bg-slate-100 font-semibold text-slate-900'
+                              : 'text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-1.5">
+                            <Maximize2 className="h-3 w-3 text-slate-500" />
+                            <span>原稿全体を表示</span>
+                          </span>
+                          <span className="font-code text-[10px] text-slate-400">⌘0</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDrawZoomMode('fit-width');
+                            setShowDrawZoomMenu(false);
+                          }}
+                          className={`flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left text-xs ${
+                            drawZoomMode === 'fit-width'
+                              ? 'bg-slate-100 font-semibold text-slate-900'
+                              : 'text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <span>幅に合わせる</span>
+                          {drawZoomMode === 'fit-width' && <Check className="h-3 w-3 text-slate-700" />}
+                        </button>
+                        <div className="my-1 border-t border-slate-100" />
+                        {MANGA_NAME_ZOOM_PRESETS.map((preset) => {
+                          const pct = Math.round(preset * 100);
+                          const isSelected =
+                            drawZoomMode === 'custom' && Math.abs(drawCustomZoom - preset) < 0.01;
+                          return (
+                            <button
+                              key={pct}
+                              type="button"
+                              onClick={() => {
+                                applyDrawCustomZoom(preset);
+                                setShowDrawZoomMenu(false);
+                              }}
+                              className={`flex w-full items-center justify-between rounded px-2.5 py-1 text-left text-xs tabular-nums ${
+                                isSelected
+                                  ? 'bg-slate-100 font-semibold text-slate-900'
+                                  : 'text-slate-700 hover:bg-slate-50'
+                              }`}
+                            >
+                              <span>
+                                {pct}%{pct === 100 ? '（原寸）' : ''}
+                              </span>
+                              <span className="font-code text-[10px] text-slate-400">
+                                {pct === 100 ? '⌘1' : isSelected ? '●' : ''}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={drawEffectiveScale >= MANGA_NAME_ZOOM_MAX - 0.01}
+                    onClick={() => handleStepDrawZoom(1)}
+                    title="拡大 (Ctrl/⌘ + +)"
+                    aria-label="拡大"
+                    className="rounded-r px-1.5 py-1 text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-35"
+                  >
+                    <ZoomIn className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                {drawZoomMode !== 'fit' && (
+                  <button
+                    type="button"
+                    onClick={() => setDrawZoomMode('fit')}
+                    title="原稿全体を表示 (Ctrl/⌘ + 0)"
+                    className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[10px] font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                  >
+                    <Maximize2 className="h-3 w-3 text-slate-500" />
+                    <span>全体表示</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Drafting Board Stage (方式案① m-auto scroll-safe centering + Option 2 Pan) */}
             <div
+              ref={drawViewportRef}
+              onPointerDown={(e) => handleViewportPointerDown(e, isHandPanActive)}
+              onPointerMove={handleViewportPointerMove}
+              onPointerUp={handleViewportPointerUp}
+              onPointerCancel={handleViewportPointerUp}
               onDragOver={(e) => {
                 if (!e.dataTransfer.types.includes('Files')) return;
                 e.preventDefault();
@@ -1754,97 +2415,86 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                 setIsDraggingExternalImage(false);
                 void handleImportImageFile(files[0]);
               }}
-              className={`relative flex flex-1 items-center justify-center overflow-auto p-4 sm:p-6 transition-colors ${
+              className={`relative flex-1 overflow-auto p-4 sm:p-5 transition-colors ${
                 isDraggingExternalImage ? 'bg-sky-50/80 ring-2 ring-inset ring-sky-400' : 'bg-[#eef2f6]'
+              } ${
+                isPanningDrag
+                  ? 'cursor-grabbing select-none'
+                  : isHandPanActive
+                    ? 'cursor-grab select-none'
+                    : ''
               }`}
             >
-              <div className="flex flex-col items-center gap-2">
-                {/* Page Caption Bar above Paper */}
-                <div className="flex w-full items-center justify-between text-[11px] text-slate-500">
-                  <div className="flex items-center gap-1.5">
-                    <span className="font-code font-bold text-slate-800">
-                      P{currentPageNumber}
-                    </span>
-                    <span>·</span>
-                    <span className={currentSideInfo.isTurnPage ? 'font-semibold text-amber-700' : ''}>
-                      {currentSideInfo.shortLabel}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      disabled={activePageIndex === 0}
-                      onClick={() => setActivePageIndex((i) => Math.max(0, i - 1))}
-                      className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-600 hover:bg-slate-50 disabled:opacity-35"
-                    >
-                      前P
-                    </button>
-                    <button
-                      type="button"
-                      disabled={activePageIndex >= pages.length - 1}
-                      onClick={() => setActivePageIndex((i) => Math.min(pages.length - 1, i + 1))}
-                      className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-600 hover:bg-slate-50 disabled:opacity-35"
-                    >
-                      次P
-                    </button>
-                  </div>
-                </div>
+              <div className="flex min-h-full min-w-full">
+                <div className="m-auto flex shrink-0 flex-col items-center gap-2">
+                  {/* B5 Paper Stack (Exact Scaled Dimensions) */}
+                  <div
+                    ref={canvasStageRef}
+                    style={{
+                      width: `${paperWidthPx}px`,
+                      height: `${paperHeightPx}px`,
+                    }}
+                    className="relative shrink-0 select-none overflow-hidden rounded-sm border border-slate-300 bg-white shadow-md"
+                  >
+                    {/* Layer 1: Option 2 Tracing Underlay */}
+                    {underlay && (
+                      <img
+                        src={underlay.dataUrl}
+                        alt={underlay.label}
+                        style={{ opacity: underlayOpacity / 100 }}
+                        className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                      />
+                    )}
 
-                {/* B5 Paper Stack */}
-                <div
-                  ref={canvasStageRef}
-                  className="relative aspect-[708/1000] h-[min(74vh,780px)] max-w-full select-none overflow-hidden rounded-sm border border-slate-300 bg-white shadow-md"
-                >
-                  {/* Layer 1: Option 2 Tracing Underlay */}
-                  {underlay && (
-                    <img
-                      src={underlay.dataUrl}
-                      alt={underlay.label}
-                      style={{ opacity: underlayOpacity / 100 }}
-                      className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                    {/* Layer 2: Guide Overlay (Non-destructive) */}
+                    <canvas
+                      ref={guideCanvasRef}
+                      width={MANGA_NAME_CANVAS_WIDTH}
+                      height={MANGA_NAME_CANVAS_HEIGHT}
+                      className="pointer-events-none absolute inset-0 h-full w-full"
                     />
-                  )}
 
-                  {/* Layer 2: Guide Overlay (Non-destructive) */}
-                  <canvas
-                    ref={guideCanvasRef}
-                    width={MANGA_NAME_CANVAS_WIDTH}
-                    height={MANGA_NAME_CANVAS_HEIGHT}
-                    className="pointer-events-none absolute inset-0 h-full w-full"
-                  />
+                    {/* Layer 3: Main Drawing Canvas */}
+                    <canvas
+                      ref={drawCanvasRef}
+                      width={MANGA_NAME_CANVAS_WIDTH}
+                      height={MANGA_NAME_CANVAS_HEIGHT}
+                      onPointerDown={handleCanvasPointerDown}
+                      onPointerMove={handleCanvasPointerMove}
+                      onPointerUp={handleCanvasPointerUp}
+                      onPointerCancel={handleCanvasPointerUp}
+                      onLostPointerCapture={handleCanvasPointerUp}
+                      className={`absolute inset-0 h-full w-full touch-none ${
+                        bubbleMoveMode || isHandPanActive
+                          ? 'pointer-events-none'
+                          : tool === 'eraser'
+                            ? 'cursor-cell'
+                            : 'cursor-crosshair'
+                      }`}
+                    />
 
-                  {/* Layer 3: Main Drawing Canvas */}
-                  <canvas
-                    ref={drawCanvasRef}
-                    width={MANGA_NAME_CANVAS_WIDTH}
-                    height={MANGA_NAME_CANVAS_HEIGHT}
-                    onPointerDown={handleCanvasPointerDown}
-                    onPointerMove={handleCanvasPointerMove}
-                    onPointerUp={handleCanvasPointerUp}
-                    onPointerCancel={handleCanvasPointerUp}
-                    className={`absolute inset-0 h-full w-full touch-none ${
-                      bubbleMoveMode
-                        ? 'pointer-events-none'
-                        : tool === 'eraser'
-                          ? 'cursor-cell'
-                          : 'cursor-crosshair'
-                    }`}
-                  />
+                    {/* Layer 4: Isolated Stroke Preview Layer (Tone / Line Tool) */}
+                    <canvas
+                      ref={previewCanvasRef}
+                      width={MANGA_NAME_CANVAS_WIDTH}
+                      height={MANGA_NAME_CANVAS_HEIGHT}
+                      style={{ opacity: tool === 'marker' ? markerOpacity : 1 }}
+                      className="pointer-events-none absolute inset-0 h-full w-full"
+                    />
 
-                  {/* Layer 4: Line Tool Rubber-Band Preview */}
-                  <canvas
-                    ref={previewCanvasRef}
-                    width={MANGA_NAME_CANVAS_WIDTH}
-                    height={MANGA_NAME_CANVAS_HEIGHT}
-                    className="pointer-events-none absolute inset-0 h-full w-full"
-                  />
+                    {/* Layer 5: Option 3 & Option 5 Proportional Vertical Speech Bubbles */}
+                    {showBubbles &&
+                      renderSpeechBubbleLayer(
+                        currentPage,
+                        activeBubbles,
+                        bubbleMoveMode && !isHandPanActive,
+                        drawEffectiveScale
+                      )}
+                  </div>
 
-                  {/* Layer 5: Option 3 Vertical Speech Bubbles */}
-                  {showBubbles && renderSpeechBubbleLayer(currentPage, activeBubbles, bubbleMoveMode)}
-                </div>
-
-                <div className="text-[10px] text-slate-400">
-                  画像ファイルのドラッグ＆ドロップ・Ctrl+V貼付に対応 · 枠線ツールは Shift で水平/垂直固定
+                  <div className="text-[10px] text-slate-400 whitespace-nowrap">
+                    Ctrl/⌘+ホイールで拡大縮小 · Space+ドラッグで移動 · 画像ドロップ/Ctrl+V貼付対応
+                  </div>
                 </div>
               </div>
             </div>
@@ -1983,6 +2633,114 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                 <span>フキダシ表示</span>
               </label>
 
+              {/* Option 1: Spread Zoom Controls */}
+              <div className="inline-flex items-center rounded border border-slate-700 bg-slate-800">
+                <button
+                  type="button"
+                  disabled={
+                    spreadEffectiveScale <= MANGA_SPREAD_ZOOM_PRESETS[0] - 0.01 &&
+                    spreadZoomMode === 'custom'
+                  }
+                  onClick={() => handleStepSpreadZoom(-1)}
+                  title="縮小 (Ctrl/⌘ + -)"
+                  aria-label="見開きを縮小"
+                  className="rounded-l px-1.5 py-1 text-slate-300 hover:bg-slate-700 hover:text-white disabled:opacity-35"
+                >
+                  <ZoomOut className="h-3.5 w-3.5" />
+                </button>
+
+                <div ref={spreadZoomMenuRef} className="relative border-x border-slate-700">
+                  <button
+                    type="button"
+                    onClick={() => setShowSpreadZoomMenu((v) => !v)}
+                    title="見開き表示倍率を選択"
+                    className="inline-flex items-center gap-1 px-2 py-1 font-code text-[11px] font-medium text-slate-100 hover:bg-slate-700 whitespace-nowrap tabular-nums"
+                  >
+                    <span>
+                      {spreadZoomMode === 'fit'
+                        ? `見開き全体 ${spreadZoomPercent}%`
+                        : `${spreadZoomPercent}%`}
+                    </span>
+                    <ChevronDown className="h-3 w-3 text-slate-400" />
+                  </button>
+
+                  {showSpreadZoomMenu && (
+                    <div className="absolute right-0 z-40 mt-1 w-44 rounded-lg border border-slate-700 bg-slate-800 p-1 text-slate-100 shadow-xl">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSpreadZoomMode('fit');
+                          setShowSpreadZoomMenu(false);
+                        }}
+                        className={`flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left text-xs ${
+                          spreadZoomMode === 'fit'
+                            ? 'bg-slate-700 font-semibold text-white'
+                            : 'text-slate-200 hover:bg-slate-700/70'
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          <Maximize2 className="h-3 w-3 text-slate-300" />
+                          <span>見開き全体を表示</span>
+                        </span>
+                        <span className="font-code text-[10px] text-slate-400">⌘0</span>
+                      </button>
+                      <div className="my-1 border-t border-slate-700" />
+                      {MANGA_SPREAD_ZOOM_PRESETS.map((preset) => {
+                        const pct = Math.round(preset * 100);
+                        const isSelected =
+                          spreadZoomMode === 'custom' &&
+                          Math.abs(spreadCustomZoom - preset) < 0.01;
+                        return (
+                          <button
+                            key={pct}
+                            type="button"
+                            onClick={() => {
+                              applySpreadCustomZoom(preset);
+                              setShowSpreadZoomMenu(false);
+                            }}
+                            className={`flex w-full items-center justify-between rounded px-2.5 py-1 text-left text-xs tabular-nums ${
+                              isSelected
+                                ? 'bg-slate-700 font-semibold text-white'
+                                : 'text-slate-200 hover:bg-slate-700/70'
+                            }`}
+                          >
+                            <span>
+                              {pct}%{pct === 100 ? '（原寸）' : ''}
+                            </span>
+                            <span className="font-code text-[10px] text-slate-400">
+                              {pct === 100 ? '⌘1' : isSelected ? '●' : ''}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={spreadEffectiveScale >= MANGA_SPREAD_ZOOM_MAX - 0.01}
+                  onClick={() => handleStepSpreadZoom(1)}
+                  title="拡大 (Ctrl/⌘ + +)"
+                  aria-label="見開きを拡大"
+                  className="rounded-r px-1.5 py-1 text-slate-300 hover:bg-slate-700 hover:text-white disabled:opacity-35"
+                >
+                  <ZoomIn className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              {spreadZoomMode !== 'fit' && (
+                <button
+                  type="button"
+                  onClick={() => setSpreadZoomMode('fit')}
+                  title="見開き全体を表示 (Ctrl/⌘ + 0)"
+                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[10px] font-medium text-slate-200 hover:bg-slate-700 whitespace-nowrap"
+                >
+                  <Maximize2 className="h-3 w-3 text-slate-300" />
+                  <span>全体</span>
+                </button>
+              )}
+
               <select
                 value={spreadCursor}
                 aria-label="見開きジャンプ"
@@ -2038,90 +2796,121 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
             </div>
           </div>
 
-          {/* Spread Book Viewport */}
-          <div className="flex flex-1 items-center justify-center overflow-auto p-4 sm:p-6">
-            <div className="grid max-w-5xl grid-cols-2 gap-1 sm:gap-1.5">
-              {[
-                { slot: activeSpread.left, sideLabel: '左ページ' },
-                { slot: activeSpread.right, sideLabel: '右ページ' },
-              ].map(({ slot, sideLabel }, colIdx) => {
-                if (!slot) {
+          {/* Spread Book Viewport (Scroll-safe m-auto + Space pan) */}
+          <div
+            ref={spreadViewportRef}
+            onPointerDown={(e) => handleViewportPointerDown(e, isSpacePanning)}
+            onPointerMove={handleViewportPointerMove}
+            onPointerUp={handleViewportPointerUp}
+            onPointerCancel={handleViewportPointerUp}
+            className={`flex-1 overflow-auto p-4 sm:p-6 ${
+              isPanningDrag
+                ? 'cursor-grabbing select-none'
+                : isSpacePanning
+                  ? 'cursor-grab select-none'
+                  : ''
+            }`}
+          >
+            <div className="flex min-h-full min-w-full">
+              <div className="m-auto flex shrink-0 items-start gap-1.5 sm:gap-2">
+                {[
+                  { slot: activeSpread.left, sideLabel: '左ページ' },
+                  { slot: activeSpread.right, sideLabel: '右ページ' },
+                ].map(({ slot, sideLabel }, colIdx) => {
+                  if (!slot) {
+                    return (
+                      <div
+                        key={colIdx}
+                        style={{
+                          width: `${spreadPageWidthPx}px`,
+                          height: `${spreadPageHeightPx}px`,
+                        }}
+                        className="flex shrink-0 flex-col items-center justify-center rounded-sm border border-dashed border-slate-700 bg-slate-800/40 text-xs text-slate-500"
+                      >
+                        <span>{sideLabel}（表紙裏／余白）</span>
+                      </div>
+                    );
+                  }
+
+                  const asset = getMangaNameForPage(scene, slot.pageIndex);
+                  const bubbles = buildAutoBubblePlacements(
+                    slot.page,
+                    binding,
+                    asset?.guideTemplate ?? 'grid_5',
+                    asset?.bubbles
+                  );
+                  const stats = countPageStats(slot.page);
+
                   return (
                     <div
-                      key={colIdx}
-                      className="flex aspect-[708/1000] h-[min(70vh,720px)] flex-col items-center justify-center rounded-sm border border-dashed border-slate-700 bg-slate-800/40 text-xs text-slate-500"
+                      key={slot.page.id}
+                      style={{ width: `${spreadPageWidthPx}px` }}
+                      className="flex shrink-0 flex-col items-center gap-2"
                     >
-                      <span>{sideLabel}（表紙裏／余白）</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isSpacePanning) return;
+                          setActivePageIndex(slot.pageIndex);
+                          setStudioMode('draw');
+                        }}
+                        style={{
+                          width: `${spreadPageWidthPx}px`,
+                          height: `${spreadPageHeightPx}px`,
+                        }}
+                        title="クリックしてこのページのネームを作画・編集"
+                        className={`group relative shrink-0 overflow-hidden rounded-sm bg-white shadow-2xl ring-1 ring-white/10 transition-shadow hover:ring-2 hover:ring-sky-400 ${
+                          isSpacePanning ? 'pointer-events-none' : ''
+                        }`}
+                      >
+                        {asset?.dataUrl ? (
+                          <img
+                            src={asset.dataUrl}
+                            alt={`P${slot.info.pageNumber}`}
+                            className="h-full w-full object-contain"
+                          />
+                        ) : (
+                          <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-slate-400">
+                            <ImageIcon className="h-8 w-8 opacity-30" />
+                            <span className="text-xs">P{slot.info.pageNumber} ネーム未作画</span>
+                            <span className="text-[10px] text-slate-400">
+                              クリックして作画を開始
+                            </span>
+                          </div>
+                        )}
+                        {showBubbles &&
+                          renderSpeechBubbleLayer(slot.page, bubbles, false, spreadEffectiveScale)}
+
+                        {/* Subtle Hover Edit Prompt */}
+                        <span className="pointer-events-none absolute bottom-2 right-2 rounded bg-slate-900/80 px-2 py-0.5 text-[10px] font-medium text-white opacity-0 transition-opacity group-hover:opacity-100">
+                          クリックで編集
+                        </span>
+                      </button>
+
+                      <div className="flex w-full items-center justify-between px-1 text-[11px] text-slate-300">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-code font-bold text-white">
+                            P{slot.info.pageNumber}
+                          </span>
+                          {slot.info.isTurnPage && (
+                            <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                              めくり
+                            </span>
+                          )}
+                          {slot.page.note.trim() && (
+                            <span className="truncate text-[10px] text-slate-400">
+                              {slot.page.note.trim()}
+                            </span>
+                          )}
+                        </div>
+                        <span className="shrink-0 font-code text-[10px] text-slate-400 tabular-nums">
+                          {stats.panelCount}コマ · {stats.totalChars}字
+                        </span>
+                      </div>
                     </div>
                   );
-                }
-
-                const asset = getMangaNameForPage(scene, slot.pageIndex);
-                const bubbles = buildAutoBubblePlacements(
-                  slot.page,
-                  binding,
-                  asset?.guideTemplate ?? 'grid_5',
-                  asset?.bubbles
-                );
-                const stats = countPageStats(slot.page);
-
-                return (
-                  <div key={slot.page.id} className="flex flex-col items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActivePageIndex(slot.pageIndex);
-                        setStudioMode('draw');
-                      }}
-                      title="クリックしてこのページのネームを作画・編集"
-                      className="group relative aspect-[708/1000] h-[min(70vh,720px)] overflow-hidden rounded-sm bg-white shadow-2xl ring-1 ring-white/10 transition-transform hover:ring-2 hover:ring-sky-400"
-                    >
-                      {asset?.dataUrl ? (
-                        <img
-                          src={asset.dataUrl}
-                          alt={`P${slot.info.pageNumber}`}
-                          className="h-full w-full object-contain"
-                        />
-                      ) : (
-                        <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-slate-400">
-                          <ImageIcon className="h-8 w-8 opacity-30" />
-                          <span className="text-xs">P{slot.info.pageNumber} ネーム未作画</span>
-                          <span className="text-[10px] text-slate-400">
-                            クリックして作画を開始
-                          </span>
-                        </div>
-                      )}
-                      {showBubbles && renderSpeechBubbleLayer(slot.page, bubbles, false)}
-
-                      {/* Subtle Hover Edit Prompt */}
-                      <span className="pointer-events-none absolute bottom-2 right-2 rounded bg-slate-900/80 px-2 py-0.5 text-[10px] font-medium text-white opacity-0 transition-opacity group-hover:opacity-100">
-                        クリックで編集
-                      </span>
-                    </button>
-
-                    <div className="flex w-full items-center justify-between px-1 text-[11px] text-slate-300">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="font-code font-bold text-white">
-                          P{slot.info.pageNumber}
-                        </span>
-                        {slot.info.isTurnPage && (
-                          <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
-                            めくり
-                          </span>
-                        )}
-                        {slot.page.note.trim() && (
-                          <span className="truncate text-[10px] text-slate-400">
-                            {slot.page.note.trim()}
-                          </span>
-                        )}
-                      </div>
-                      <span className="shrink-0 font-code text-[10px] text-slate-400 tabular-nums">
-                        {stats.panelCount}コマ · {stats.totalChars}字
-                      </span>
-                    </div>
-                  </div>
-                );
-              })}
+                })}
+              </div>
             </div>
           </div>
         </div>
@@ -2240,7 +3029,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                                 （未作画）
                               </div>
                             )}
-                            {showBubbles && renderSpeechBubbleLayer(slot.page, bubbles, false)}
+                            {showBubbles && renderSpeechBubbleLayer(slot.page, bubbles, false, 0.62)}
                           </div>
                           {printIncludeNotes && slot.page.note.trim() && (
                             <p className="text-[11px] text-slate-600">

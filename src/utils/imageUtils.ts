@@ -3,6 +3,7 @@ import type {
   CharacterData,
   IllustrationAssetData,
   ReferenceImage,
+  SavedSketchLayer,
   SceneData,
   VisibilityType,
   WorldSettingData,
@@ -51,6 +52,71 @@ export function filterReferenceImagesForMode(
 
 export const filterCharacterImagesForMode = filterReferenceImagesForMode;
 
+export const MAX_SAVED_SKETCH_LAYERS = 6;
+
+export function normalizeSavedSketchLayers(
+  rawLayers: unknown
+): SavedSketchLayer[] | undefined {
+  if (!Array.isArray(rawLayers) || rawLayers.length === 0) return undefined;
+
+  const normalized: SavedSketchLayer[] = [];
+  const seenLayerIds = new Set<string>();
+
+  for (let idx = 0; idx < rawLayers.length && normalized.length < MAX_SAVED_SKETCH_LAYERS; idx++) {
+    const raw = rawLayers[idx] as Partial<SavedSketchLayer> | null | undefined;
+    if (!raw || typeof raw !== 'object') continue;
+
+    // Blank layers omit dataUrl (or pass ''); non-empty dataUrl MUST pass image safety check
+    let safeDataUrl: string | undefined;
+    if (typeof raw.dataUrl === 'string' && raw.dataUrl.trim() !== '') {
+      if (!isSafeImageDataUrl(raw.dataUrl)) {
+        continue;
+      }
+      safeDataUrl = raw.dataUrl;
+    }
+
+    const baseId =
+      typeof raw.id === 'string' && raw.id.trim()
+        ? raw.id.trim().slice(0, 80)
+        : `layer_${idx + 1}`;
+    let uniqueId = baseId;
+    let suffix = 2;
+    while (seenLayerIds.has(uniqueId)) {
+      uniqueId = `${baseId}_${suffix++}`;
+    }
+    seenLayerIds.add(uniqueId);
+
+    const name =
+      typeof raw.name === 'string' && raw.name.trim()
+        ? raw.name.trim().slice(0, 40)
+        : `レイヤー ${normalized.length + 1}`;
+    const visible = typeof raw.visible === 'boolean' ? raw.visible : true;
+    const locked = typeof raw.locked === 'boolean' ? raw.locked : false;
+    const rawOpacity = typeof raw.opacity === 'number' && Number.isFinite(raw.opacity)
+      ? raw.opacity
+      : 1;
+    const opacity = Math.round(Math.max(0.1, Math.min(1, rawOpacity)) * 100) / 100;
+
+    const entry: SavedSketchLayer = {
+      id: uniqueId,
+      name,
+      visible,
+      locked,
+      opacity,
+    };
+    if (raw.isSourceLayer === true) {
+      entry.isSourceLayer = true;
+    }
+    if (safeDataUrl) {
+      entry.dataUrl = safeDataUrl;
+    }
+
+    normalized.push(entry);
+  }
+
+  return normalized.length > 0 ? normalized : undefined;
+}
+
 export function normalizeReferenceImages(
   rawImages: unknown,
   maxCount = MAX_REFERENCE_IMAGES
@@ -95,7 +161,15 @@ export function normalizeReferenceImages(
         ? rawImg.createdAt.trim()
         : undefined;
 
-    normalized.push({
+    const sketchLayers = normalizeSavedSketchLayers(rawImg.sketchLayers);
+    const sketchActiveLayerId =
+      sketchLayers &&
+      typeof rawImg.sketchActiveLayerId === 'string' &&
+      sketchLayers.some((l) => l.id === rawImg.sketchActiveLayerId)
+        ? rawImg.sketchActiveLayerId
+        : undefined;
+
+    const item: ReferenceImage = {
       id: uniqueId,
       dataUrl: rawImg.dataUrl,
       label,
@@ -103,7 +177,15 @@ export function normalizeReferenceImages(
       width,
       height,
       createdAt,
-    });
+    };
+    if (sketchLayers) {
+      item.sketchLayers = sketchLayers;
+      if (sketchActiveLayerId) {
+        item.sketchActiveLayerId = sketchActiveLayerId;
+      }
+    }
+
+    normalized.push(item);
   }
 
   return normalized.length > 0 ? normalized : undefined;
