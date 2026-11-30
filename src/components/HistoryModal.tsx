@@ -28,6 +28,7 @@ interface HistoryModalProps {
   onCreateSnapshot: () => void;
   onRestoreSnapshot: (snapshot: HistorySnapshot) => void;
   onDeleteSnapshot: (snapshotId: string) => void;
+  onOpenBackupImport?: () => void;
 }
 
 function formatDateTime(iso: string): string {
@@ -61,6 +62,7 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
   onCreateSnapshot,
   onRestoreSnapshot,
   onDeleteSnapshot,
+  onOpenBackupImport,
 }) => {
   const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null);
   const isAdult = activeMode === 'adult';
@@ -306,15 +308,27 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50/60 px-5 py-2.5 text-[11px] text-slate-500">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50/60 px-5 py-2.5 text-[11px] text-slate-500">
           <span>※ PWA ストレージ容量保護のため、古い履歴から自動で削除されます</span>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-md border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            閉じる
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {onOpenBackupImport && (
+              <button
+                type="button"
+                onClick={onOpenBackupImport}
+                className="flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <Archive className="h-3.5 w-3.5 text-slate-500" />
+                <span>ファイルから読み込み (.zip/.json)...</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-md border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              閉じる
+            </button>
+          </div>
         </div>
       </div>
     </div>

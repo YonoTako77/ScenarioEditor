@@ -144,7 +144,7 @@ function buildWrongKindMessage(filename: string, detected: DetectedJsonKind, exp
     case 'project':
       return `${filename}: プロジェクト設定（project.json）は個別読み込みできません。`;
     case 'snapshot':
-      return `${filename}: バックアップ履歴ファイルです。画面上部の「履歴」から復元してください。`;
+      return `${filename}: プロジェクトバックアップファイルです。画面上部のメニュー「共通バックアップ書き出し・読み込み（.zip / .json）」から読み込んでください。`;
     case 'character':
       return `${filename}: キャラクター設定ファイルです。characters/ から読み込んでください。`;
     case 'world':

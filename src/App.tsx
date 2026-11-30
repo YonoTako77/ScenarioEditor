@@ -90,7 +90,12 @@ import {
 } from './utils/storageManager';
 import { HeaderBar } from './components/HeaderBar';
 import { HistoryModal } from './components/HistoryModal';
+import {
+  BackupTransferModal,
+  type BackupImportOptions,
+} from './components/BackupTransferModal';
 import { TagManagerModal } from './components/TagManagerModal';
+import type { ParsedBackupPackage } from './utils/workspaceBackup';
 import { LeftTreePane } from './components/LeftTreePane';
 import {
   SceneEditorPane,
@@ -185,6 +190,10 @@ export default function App() {
   const [isNewProjectModalOpen, setIsNewProjectModalOpen] = useState(false);
   const [isResetBrowserModalOpen, setIsResetBrowserModalOpen] = useState(false);
   const [isHistoryModalOpen, setIsHistoryModalOpen] = useState(false);
+  const [backupTransferModal, setBackupTransferModal] = useState<{
+    isOpen: boolean;
+    initialTab: 'export' | 'import';
+  }>({ isOpen: false, initialTab: 'export' });
   const [isTagManagerOpen, setIsTagManagerOpen] = useState(false);
   const [tagUndoSnapshot, setTagUndoSnapshot] = useState<TagMutationSnapshot | null>(null);
   const tagUndoTimerRef = useRef<number | null>(null);
@@ -431,6 +440,82 @@ export default function App() {
       setNoticeBanner('スナップショットの削除に失敗しました。');
     }
   }, []);
+
+  const handleImportBackupWorkspace = useCallback(
+    async (
+      pkg: ParsedBackupPackage,
+      options: BackupImportOptions
+    ): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        await flushPendingSave();
+
+        if (options.createSafetySnapshot) {
+          try {
+            const { snapshots } = await storageManager.saveHistorySnapshot(
+              latestWorkspaceRef.current,
+              'manual'
+            );
+            setHistorySnapshots(snapshots);
+          } catch {
+            // Continue import even if optional safety snapshot fails (e.g. tight quota)
+          }
+        }
+
+        if (options.disconnectFolderBeforeApply) {
+          await storageManager.disconnectDirectory();
+          setPendingReconnectDir(null);
+        }
+
+        const imported = normalizeWorkspace(pkg.workspace);
+        applyLoadedWorkspace(imported);
+        const { storageMode, directoryName } = await storageManager.save(imported);
+        baselineFingerprintRef.current = JSON.stringify(imported);
+        setSaveStatus({
+          state: 'saved',
+          storageMode,
+          directoryName,
+          lastSavedAt: new Date().toISOString(),
+          hasPendingChanges: false,
+        });
+        setBackupTransferModal((prev) => ({ ...prev, isOpen: false }));
+        await refreshHistory(true);
+        setNoticeBanner(
+          storageMode === 'filesystem' && directoryName
+            ? `「${pkg.filename}」からプロジェクト「${imported.project.title}」を読み込み、フォルダ「${directoryName}」へ反映しました。`
+            : `「${pkg.filename}」からプロジェクト「${imported.project.title}」を読み込みました。`
+        );
+        return { ok: true };
+      } catch (err: unknown) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'バックアップからの読み込みに失敗しました。';
+        return { ok: false, error: message };
+      }
+    },
+    [applyLoadedWorkspace, flushPendingSave, refreshHistory]
+  );
+
+  // Flush pending debounced edits immediately when switching apps / hiding tab / leaving page
+  useEffect(() => {
+    if (!hydrated) return;
+    const handleBackgroundFlush = () => {
+      if (debounceTimerRef.current !== null || saveStatusRef.current.hasPendingChanges) {
+        void flushPendingSave();
+      }
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        handleBackgroundFlush();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handleBackgroundFlush);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handleBackgroundFlush);
+    };
+  }, [hydrated, flushPendingSave]);
 
   // Debounced auto-save countdown on workspace changes
   useEffect(() => {
@@ -4213,6 +4298,9 @@ export default function App() {
           setIsHistoryModalOpen(true);
           void refreshHistory();
         }}
+        onOpenBackupTransfer={(tab) => {
+          setBackupTransferModal({ isOpen: true, initialTab: tab });
+        }}
         tagCount={projectTagCloudItems.length}
         onOpenTagManager={() => {
           clearTagUndoTimer();
@@ -4669,6 +4757,22 @@ export default function App() {
         onCreateSnapshot={() => void handleCreateManualSnapshot()}
         onRestoreSnapshot={(snap) => void handleRestoreSnapshot(snap)}
         onDeleteSnapshot={(id) => void handleDeleteSnapshot(id)}
+        onOpenBackupImport={() => {
+          setIsHistoryModalOpen(false);
+          setBackupTransferModal({ isOpen: true, initialTab: 'import' });
+        }}
+      />
+
+      <BackupTransferModal
+        isOpen={backupTransferModal.isOpen}
+        workspace={workspace}
+        activeMode={activeMode}
+        storageMode={saveStatus.storageMode}
+        directoryName={saveStatus.directoryName}
+        initialTab={backupTransferModal.initialTab}
+        onClose={() => setBackupTransferModal((prev) => ({ ...prev, isOpen: false }))}
+        onBeforeExport={flushPendingSave}
+        onImportWorkspace={handleImportBackupWorkspace}
       />
 
       <TagManagerModal
