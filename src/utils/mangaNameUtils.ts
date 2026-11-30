@@ -5,12 +5,19 @@ import type {
   MangaNameBubblePlacement,
   MangaNameGuideId,
   MangaNamePageAsset,
+  MangaNameTemplateBubble,
   MangaPage,
   SceneData,
   WorldSettingData,
 } from '../types/scenario';
 import { isSafeImageDataUrl } from './imageUtils';
 import { compileMangaSpeechText, buildMangaSpreads } from './mangaEngine';
+import {
+  buildTemplateBubblesFromPlacements,
+  compositeMangaNameLayersToContext,
+  normalizeMangaNameLayers,
+  normalizeMangaNameTemplateBubbles,
+} from './mangaNameLayerEngine';
 
 export const MAX_MANGA_NAME_PAGES = 64;
 export const MANGA_NAME_CANVAS_WIDTH = 708;
@@ -182,11 +189,20 @@ export function normalizeMangaNamePages(raw: unknown): MangaNamePageAsset[] | un
     if (pageIndex < 0 || pageIndex >= MAX_MANGA_NAME_PAGES) continue;
     const dataUrl = typeof obj.dataUrl === 'string' && isSafeImageDataUrl(obj.dataUrl) ? obj.dataUrl : '';
     const bubbles = normalizeMangaNameBubbles(obj.bubbles);
+    const layers = normalizeMangaNameLayers(obj.layers);
+    const validLayerIds = layers ? new Set(layers.map((l) => l.id)) : undefined;
+    const defaultBubbleLayerId =
+      layers?.find((l) => l.kind === 'bubble')?.id ?? layers?.[layers.length - 1]?.id ?? 'layer_bubble';
+    const templateBubbles = normalizeMangaNameTemplateBubbles(
+      obj.templateBubbles,
+      validLayerIds,
+      defaultBubbleLayerId
+    );
     const linkedIllustrationId =
       typeof obj.linkedIllustrationId === 'string' && obj.linkedIllustrationId.trim()
         ? obj.linkedIllustrationId.trim()
         : undefined;
-    if (!dataUrl && !bubbles && !linkedIllustrationId) continue;
+    if (!dataUrl && !bubbles && !layers && !templateBubbles && !linkedIllustrationId) continue;
 
     byIndex.set(pageIndex, {
       pageIndex,
@@ -195,6 +211,8 @@ export function normalizeMangaNamePages(raw: unknown): MangaNamePageAsset[] | un
       height: typeof obj.height === 'number' && obj.height > 0 ? Math.round(obj.height) : undefined,
       guideTemplate: obj.guideTemplate ? normalizeMangaNameGuideId(obj.guideTemplate) : undefined,
       ...(bubbles ? { bubbles } : {}),
+      ...(layers ? { layers } : {}),
+      ...(templateBubbles ? { templateBubbles } : {}),
       ...(linkedIllustrationId ? { linkedIllustrationId } : {}),
       updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : undefined,
     });
@@ -557,14 +575,15 @@ export interface ComposeMangaNamePageOptions {
   activeMode: ActiveMode;
   includeGuide?: boolean;
   includeBubbles?: boolean;
+  excludeDraft?: boolean;
   includePageNumber?: boolean;
   width?: number;
   height?: number;
 }
 
 /**
- * Option 5: Composites a single manga name page (white paper + sketch/imported image + optional guide/bubbles/page number)
- * into a crisp PNG or WebP data URL.
+ * Option 5 + Option 4: Composites a single manga name page (white paper + multi-layer stack or legacy image + optional guide/bubbles/page number)
+ * into a crisp PNG or WebP data URL, optionally excluding draft layers.
  */
 export async function composeMangaNamePageDataUrl(
   options: ComposeMangaNamePageOptions,
@@ -592,7 +611,42 @@ export async function composeMangaNamePageDataUrl(
     );
   }
 
-  if (options.nameAsset?.dataUrl) {
+  const assetLayers = options.nameAsset?.layers;
+  if (assetLayers && assetLayers.length > 0) {
+    // Load visible raster layers (skipping draft when excludeDraft is true)
+    const layerSources = new Map<string, CanvasImageSource>();
+    await Promise.all(
+      assetLayers.map(async (layer) => {
+        if (!layer.visible) return;
+        if (options.excludeDraft && layer.kind === 'draft') return;
+        if (!layer.dataUrl) return;
+        try {
+          const img = await loadImageAsync(layer.dataUrl);
+          layerSources.set(layer.id, img);
+        } catch {
+          // Skip undecodable layer safely
+        }
+      })
+    );
+
+    const layerCanvas = document.createElement('canvas');
+    layerCanvas.width = width;
+    layerCanvas.height = height;
+    const layerCtx = layerCanvas.getContext('2d');
+    if (layerCtx) {
+      compositeMangaNameLayersToContext({
+        ctx: layerCtx,
+        width,
+        height,
+        layers: assetLayers,
+        layerSources,
+        templateBubbles: options.nameAsset?.templateBubbles ?? [],
+        excludeDraft: Boolean(options.excludeDraft),
+        fillWhiteBackground: false,
+      });
+      ctx.drawImage(layerCanvas, 0, 0, width, height);
+    }
+  } else if (options.nameAsset?.dataUrl) {
     try {
       const img = await loadImageAsync(options.nameAsset.dataUrl);
       const scale = Math.min(width / img.naturalWidth, height / img.naturalHeight);
@@ -666,9 +720,18 @@ export async function downloadMangaNameContactSheetPng(params: {
   activeMode: ActiveMode;
   includeBubbles: boolean;
   includeGuide: boolean;
+  excludeDraft?: boolean;
 }): Promise<void> {
-  const { scene, pages, characters, worldSettings, activeMode, includeBubbles, includeGuide } =
-    params;
+  const {
+    scene,
+    pages,
+    characters,
+    worldSettings,
+    activeMode,
+    includeBubbles,
+    includeGuide,
+    excludeDraft = false,
+  } = params;
   const binding: MangaBindingDirection = scene.mangaBinding ?? 'rtl';
   const startPage = Math.max(1, scene.mangaStartPage ?? 1);
   const spreads = buildMangaSpreads(pages, startPage, binding);
@@ -706,7 +769,7 @@ export async function downloadMangaNameContactSheetPng(params: {
   ctx.fillStyle = '#64748b';
   ctx.font = '500 13px "Noto Sans JP", sans-serif';
   ctx.fillText(
-    `${binding === 'rtl' ? '右綴じ（日本標準）' : '左綴じ'} · ${activeMode === 'adult' ? 'R18モード' : '一般モード'}`,
+    `${binding === 'rtl' ? '右綴じ（日本標準）' : '左綴じ'} · ${activeMode === 'adult' ? 'R18モード' : '一般モード'}${excludeDraft ? ' · 下書き除外' : ''}`,
     marginX,
     marginY + 30
   );
@@ -743,6 +806,7 @@ export async function downloadMangaNameContactSheetPng(params: {
           activeMode,
           includeGuide,
           includeBubbles,
+          excludeDraft,
           includePageNumber: true,
           width: pageW,
           height: pageH,
@@ -759,6 +823,40 @@ export async function downloadMangaNameContactSheetPng(params: {
 
   const safeTitle = (scene.title || 'manga').replace(/\s+/g, '_').slice(0, 40);
   triggerDataUrlDownload(canvas.toDataURL('image/png'), `${safeTitle}_name_sheet.png`);
+}
+
+/**
+ * Option 5: Converts a page's script speeches into editable template bubbles on the active bubble layer.
+ */
+export function convertScriptSpeechesToTemplateBubbles(params: {
+  page: MangaPage;
+  binding: MangaBindingDirection;
+  guideId: MangaNameGuideId;
+  targetLayerId: string;
+  characters: CharacterData[];
+  worldSettings: WorldSettingData[];
+  activeMode: ActiveMode;
+  existingPlacements?: MangaNameBubblePlacement[];
+  existingTemplateBubbles?: readonly MangaNameTemplateBubble[];
+}): {
+  bubbles: MangaNameTemplateBubble[];
+  addedCount: number;
+  skippedCount: number;
+} {
+  const placements = buildAutoBubblePlacements(
+    params.page,
+    params.binding,
+    params.guideId,
+    params.existingPlacements
+  );
+  return buildTemplateBubblesFromPlacements({
+    page: params.page,
+    placements,
+    targetLayerId: params.targetLayerId,
+    compileText: (raw) =>
+      compileMangaSpeechText(raw, params.characters, params.worldSettings, params.activeMode),
+    existingTemplateBubbles: params.existingTemplateBubbles,
+  });
 }
 
 /**

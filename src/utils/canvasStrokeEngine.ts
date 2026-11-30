@@ -17,7 +17,7 @@ export interface StrokePoint {
 }
 
 export interface StrokeRenderStyle {
-  color: string;
+  color: string | CanvasPattern;
   lineWidth: number;
   compositeOperation?: GlobalCompositeOperation;
   alpha?: number;

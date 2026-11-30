@@ -38,15 +38,25 @@ import {
   commitOverlayStrokeToMain,
   DEFAULT_IDEA_MARKER_OPACITY,
   drawIncrementalSmoothSegment,
-  ERASER_WIDTH_MULTIPLIER,
   finalizeIncrementalSmoothStroke,
   MARKER_OPACITY_MAX,
   MARKER_OPACITY_MIN,
-  MARKER_WIDTH_MULTIPLIER,
   renderOverlayMarkerStroke,
   shouldAppendStrokePoint,
   type StrokePoint,
 } from '../utils/canvasStrokeEngine';
+import {
+  DEFAULT_IDEA_SKETCH_TOOL_SIZES,
+  IDEA_SKETCH_BRUSH_SIZES_STORAGE_KEY,
+  IDEA_SKETCH_TOOL_LABELS,
+  clampBrushSizePx,
+  loadPersistedToolSizes,
+  resolveBrushSizeShortcutDirection,
+  savePersistedToolSizes,
+  stepBrushSizePx,
+  type IdeaSketchToolSizeMap,
+} from '../utils/brushSizeUtils';
+import { BrushSizeControl, CanvasBrushCursorOverlay } from './BrushSizeControl';
 import {
   buildDuplicateLayerName,
   buildDuplicateSketchLabel,
@@ -113,12 +123,6 @@ const SKETCH_COLORS = [
   { hex: '#16a34a', label: '緑メモ' },
 ];
 
-const BRUSH_SIZES = [
-  { id: 's', label: '細', width: 2.5 },
-  { id: 'm', label: '中', width: 5 },
-  { id: 'l', label: '太', width: 11 },
-] as const;
-
 const LAYER_THUMB_WIDTH = 48;
 const LAYER_THUMB_HEIGHT = 36;
 const LAYER_DRAG_THRESHOLD_PX = 4;
@@ -184,6 +188,7 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
 
   // Visible composite display canvas + offscreen per-layer pixel buffers + isolated marker stroke buffer
   const displayCanvasRef = useRef<HTMLCanvasElement>(null);
+  const brushCursorRef = useRef<HTMLDivElement>(null);
   const layerCanvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const markerBufferCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const thumbCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -252,8 +257,27 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
 
   const [tool, setTool] = useState<SketchTool>('pen');
   const [color, setColor] = useState('#1e293b');
-  const [brushSize, setBrushSize] = useState<number>(5);
+  const [toolSizes, setToolSizes] = useState<IdeaSketchToolSizeMap>(() =>
+    loadPersistedToolSizes(IDEA_SKETCH_BRUSH_SIZES_STORAGE_KEY, DEFAULT_IDEA_SKETCH_TOOL_SIZES)
+  );
+  const [isCursorInsideCanvas, setIsCursorInsideCanvas] = useState(false);
+  const [canvasDisplayScale, setCanvasDisplayScale] = useState<number>(1);
   const [markerOpacity, setMarkerOpacity] = useState<number>(DEFAULT_IDEA_MARKER_OPACITY);
+
+  const currentBrushSizePx = toolSizes[tool];
+
+  const handleChangeCurrentToolSizePx = useCallback(
+    (nextPx: number) => {
+      const clamped = clampBrushSizePx(nextPx, DEFAULT_IDEA_SKETCH_TOOL_SIZES[tool]);
+      setToolSizes((prev) => {
+        if (prev[tool] === clamped) return prev;
+        const updated = { ...prev, [tool]: clamped };
+        savePersistedToolSizes(IDEA_SKETCH_BRUSH_SIZES_STORAGE_KEY, updated);
+        return updated;
+      });
+    },
+    [tool]
+  );
   const [showGrid, setShowGrid] = useState(true);
   const [includeGridOnSave, setIncludeGridOnSave] = useState(false);
   const [keepLayersOnSave, setKeepLayersOnSave] = useState<boolean>(true);
@@ -1368,9 +1392,22 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
         // Option 2: Alt/Option + Up/Down to reorder active layer
         e.preventDefault();
         handleReorderActiveLayer(e.key === 'ArrowUp' ? 'up' : 'down');
+      } else if (!isEditingInput && !renamingLayerId) {
+        const sizeStepDir = resolveBrushSizeShortcutDirection(e);
+        if (sizeStepDir !== null) {
+          e.preventDefault();
+          setToolSizes((prev) => {
+            const nextVal = stepBrushSizePx(prev[tool], sizeStepDir);
+            if (prev[tool] === nextVal) return prev;
+            const updated = { ...prev, [tool]: nextVal };
+            savePersistedToolSizes(IDEA_SKETCH_BRUSH_SIZES_STORAGE_KEY, updated);
+            return updated;
+          });
+        }
       }
     };
     const onWindowBlur = () => {
+      setIsCursorInsideCanvas(false);
       if (activeStrokeRef.current) {
         finalizeActiveStroke();
       }
@@ -1387,6 +1424,7 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
   }, [
     isOpen,
     renamingLayerId,
+    tool,
     requestClose,
     handleUndo,
     handleReorderActiveLayer,
@@ -1431,13 +1469,30 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
     setHasUnsavedChanges(true);
     setConfirmDiscard(false);
 
+    const updateBrushCursorFromEvent = (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (e.pointerType === 'touch') {
+        if (isCursorInsideCanvas) setIsCursorInsideCanvas(false);
+        return;
+      }
+      const rect = e.currentTarget.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const nextScale = rect.width / Math.max(1, dims.width);
+      if (Math.abs(nextScale - canvasDisplayScale) > 0.005) {
+        setCanvasDisplayScale(nextScale);
+      }
+      if (brushCursorRef.current) {
+        const cx = e.clientX - rect.left;
+        const cy = e.clientY - rect.top;
+        brushCursorRef.current.style.transform = `translate3d(${cx}px, ${cy}px, 0)`;
+      }
+      if (!isCursorInsideCanvas) {
+        setIsCursorInsideCanvas(true);
+      }
+    };
+
     const pt = getCanvasPoint(e);
-    const lineWidth =
-      tool === 'eraser'
-        ? brushSize * ERASER_WIDTH_MULTIPLIER
-        : tool === 'marker'
-          ? brushSize * MARKER_WIDTH_MULTIPLIER
-          : brushSize;
+    updateBrushCursorFromEvent(e);
+    const lineWidth = currentBrushSizePx;
     const strokeColor = tool === 'eraser' ? '#000000' : color;
     const opacity = clampMarkerOpacity(markerOpacity);
 
@@ -1472,7 +1527,30 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
     compositeLayersToDisplay();
   };
 
+  const handleCanvasHoverMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType === 'touch') {
+      if (isCursorInsideCanvas) setIsCursorInsideCanvas(false);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width > 0) {
+      const nextScale = rect.width / Math.max(1, dims.width);
+      if (Math.abs(nextScale - canvasDisplayScale) > 0.005) {
+        setCanvasDisplayScale(nextScale);
+      }
+      if (brushCursorRef.current) {
+        const cx = e.clientX - rect.left;
+        const cy = e.clientY - rect.top;
+        brushCursorRef.current.style.transform = `translate3d(${cx}px, ${cy}px, 0)`;
+      }
+      if (!isCursorInsideCanvas) {
+        setIsCursorInsideCanvas(true);
+      }
+    }
+  };
+
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    handleCanvasHoverMove(e);
     const stroke = activeStrokeRef.current;
     if (!stroke || stroke.pointerId !== e.pointerId) return;
     if (e.pointerType === 'mouse' && e.buttons === 0) {
@@ -1778,23 +1856,16 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
               ))}
             </div>
 
-            {/* Width */}
-            <div className="inline-flex rounded-md border border-slate-200 bg-white p-0.5">
-              {BRUSH_SIZES.map((b) => (
-                <button
-                  key={b.id}
-                  type="button"
-                  onClick={() => setBrushSize(b.width)}
-                  className={`rounded px-2 py-1 text-[11px] font-medium ${
-                    brushSize === b.width
-                      ? 'bg-slate-200 text-slate-900'
-                      : 'text-slate-500 hover:text-slate-800'
-                  }`}
-                >
-                  {b.label}
-                </button>
-              ))}
-            </div>
+            {/* Hybrid Integer-px Brush Size Control (管理案B + UI案③ + Options 2-4) */}
+            <BrushSizeControl
+              toolKey={tool}
+              toolLabel={IDEA_SKETCH_TOOL_LABELS[tool]}
+              sizePx={currentBrushSizePx}
+              defaultSizePx={DEFAULT_IDEA_SKETCH_TOOL_SIZES[tool]}
+              onChangeSizePx={handleChangeCurrentToolSizePx}
+              previewColor={color}
+              isAdult={isAdult}
+            />
 
             {/* Marker Opacity Control */}
             {tool === 'marker' && (
@@ -1896,7 +1967,7 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
             )}
 
             <div
-              className="relative max-h-[54vh] max-w-full shadow-md ring-1 ring-slate-300 bg-white"
+              className="relative max-h-[54vh] max-w-full overflow-hidden shadow-md ring-1 ring-slate-300 bg-white"
               style={{ aspectRatio: `${dims.width} / ${dims.height}` }}
             >
               {/* Single Composite Display Canvas (real-time Z-ordered multi-layer rendering) */}
@@ -1904,18 +1975,29 @@ export const IdeaSketchModal: React.FC<IdeaSketchModalProps> = ({
                 ref={displayCanvasRef}
                 width={dims.width}
                 height={dims.height}
+                onPointerEnter={handleCanvasHoverMove}
                 onPointerDown={handlePointerDown}
                 onPointerMove={handlePointerMove}
                 onPointerUp={handlePointerUp}
                 onPointerCancel={handlePointerUp}
+                onPointerLeave={() => setIsCursorInsideCanvas(false)}
                 onLostPointerCapture={handlePointerUp}
                 className={`block h-full w-full touch-none ${
                   isCanvasDrawBlocked
                     ? 'cursor-not-allowed'
-                    : tool === 'eraser'
-                      ? 'cursor-cell'
-                      : 'cursor-crosshair'
+                    : isCursorInsideCanvas && !isLoadingSource
+                      ? 'cursor-none'
+                      : tool === 'eraser'
+                        ? 'cursor-cell'
+                        : 'cursor-crosshair'
                 }`}
+              />
+              {/* Option 1: Real-Scale Circular Brush Cursor Overlay */}
+              <CanvasBrushCursorOverlay
+                cursorRef={brushCursorRef}
+                visible={isCursorInsideCanvas && !isCanvasDrawBlocked && !isLoadingSource}
+                diameterCssPx={currentBrushSizePx * canvasDisplayScale}
+                isEraser={tool === 'eraser'}
               />
               {/* Non-destructive Thirds Guide */}
               {showGrid && (

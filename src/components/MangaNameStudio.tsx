@@ -36,16 +36,20 @@ import type {
   IllustrationAssetData,
   MangaBindingDirection,
   MangaNameBubblePlacement,
+  MangaNameBubbleShape,
   MangaNameGuideId,
+  MangaNameLayerAsset,
+  MangaNameLayerKind,
   MangaNamePageAsset,
+  MangaNameTemplateBubble,
   MangaPage,
   MangaPanel,
   MangaSpeech,
+  MangaTonePatternId,
   SceneData,
   WorldSettingData,
 } from '../types/scenario';
 import {
-  MANGA_SPEECH_TYPE_META,
   buildMangaSpreads,
   compileMangaSpeechText,
   countPageStats,
@@ -67,6 +71,7 @@ import {
   computeMangaNameFitWidthScale,
   computeMangaSpreadFitScale,
   computeScaledBubbleStyle,
+  convertScriptSpeechesToTemplateBubbles,
   downloadMangaNameContactSheetPng,
   downloadMangaNamePagePng,
   drawMangaNameGuideOverlay,
@@ -76,6 +81,40 @@ import {
   type MangaNameZoomMode,
   type MangaSpreadZoomMode,
 } from '../utils/mangaNameUtils';
+import {
+  MANGA_LAYER_KIND_META,
+  MANGA_TONE_PATTERNS,
+  MAX_MANGA_NAME_LAYERS,
+  compositeMangaNameLayersToContext,
+  createDefaultMangaNameLayers,
+  createMangaNameLayer,
+  createTemplateBubble,
+  createToneCanvasPattern,
+  hasAnyDraftContent,
+  hitTestTemplateBubble,
+  isCanvasCompletelyBlank,
+  renderTemplateBubbleOnCanvas,
+  reorderMangaNameLayers,
+  resolvePageLayers,
+  type ActiveLayerPreviewOverlay,
+} from '../utils/mangaNameLayerEngine';
+import {
+  MangaNameRightSidebar,
+  type BubbleDrawMode,
+  type MangaNameRightTab,
+} from './MangaNameRightSidebar';
+import {
+  HAND_BUBBLE_FILL_MODE_META,
+  applyManualWhiteBucketErase,
+  applyManualWhiteBucketFill,
+  autoFillEnclosedRegionsOnCanvas,
+  commitRealtimeBubbleStroke,
+  renderRealtimeBubblePreview,
+  type BubbleBucketToolMode,
+  type BubbleFillOpacityPreset,
+  type BubbleGapCloseLevel,
+  type HandBubbleFillMode,
+} from '../utils/mangaBubbleFillEngine';
 import { compressImageFileToDataUrl, filterReferenceImagesForMode } from '../utils/imageUtils';
 import { getVisibleIllustrationImages } from '../utils/illustrationUtils';
 import {
@@ -84,16 +123,27 @@ import {
   commitOverlayStrokeToMain,
   DEFAULT_MANGA_TONE_OPACITY,
   drawIncrementalSmoothSegment,
-  ERASER_WIDTH_MULTIPLIER,
   finalizeIncrementalSmoothStroke,
   MARKER_OPACITY_MAX,
   MARKER_OPACITY_MIN,
-  MARKER_WIDTH_MULTIPLIER,
   renderOverlayMarkerStroke,
   resolveSnappedLineEnd,
   shouldAppendStrokePoint,
   type StrokePoint,
 } from '../utils/canvasStrokeEngine';
+import {
+  DEFAULT_MANGA_NAME_TOOL_SIZES,
+  MANGA_NAME_BRUSH_SIZES_STORAGE_KEY,
+  MANGA_NAME_TOOL_LABELS,
+  clampBrushSizePx,
+  loadPersistedToolSizes,
+  resolveBrushSizeShortcutDirection,
+  savePersistedToolSizes,
+  stepBrushSizePx,
+  type MangaNameBrushToolKey,
+  type MangaNameToolSizeMap,
+} from '../utils/brushSizeUtils';
+import { BrushSizeControl, CanvasBrushCursorOverlay } from './BrushSizeControl';
 
 export interface MangaNameRegisterPagePayload {
   pageIndex: number;
@@ -201,12 +251,6 @@ const PEN_COLORS = [
   { id: 'green', label: '緑メモ', value: '#16a34a' },
 ] as const;
 
-const BRUSH_SIZES = [
-  { id: 'thin', label: '細', px: 2 },
-  { id: 'medium', label: '中', px: 4 },
-  { id: 'thick', label: '太', px: 9 },
-] as const;
-
 const MAX_UNDO_STEPS = 20;
 
 export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
@@ -239,11 +283,38 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
   );
   const [spreadCursor, setSpreadCursor] = useState<number>(0);
 
-  // Drawing tool state
+  // Drawing tool & multi-layer state (管理案B: per-tool independent integer px)
   const [tool, setTool] = useState<DrawTool>('pen');
+  const [lastDrawTool, setLastDrawTool] = useState<MangaNameBrushToolKey>('pen');
   const [penColor, setPenColor] = useState<string>(PEN_COLORS[0].value);
-  const [brushSize, setBrushSize] = useState<number>(BRUSH_SIZES[1].px);
+  const [toolSizes, setToolSizes] = useState<MangaNameToolSizeMap>(() =>
+    loadPersistedToolSizes(MANGA_NAME_BRUSH_SIZES_STORAGE_KEY, DEFAULT_MANGA_NAME_TOOL_SIZES)
+  );
+  const [isCursorInsideCanvas, setIsCursorInsideCanvas] = useState<boolean>(false);
   const [markerOpacity, setMarkerOpacity] = useState<number>(DEFAULT_MANGA_TONE_OPACITY);
+
+  useEffect(() => {
+    if (tool !== 'hand') {
+      setLastDrawTool(tool);
+    }
+  }, [tool]);
+
+  const activeDrawToolKey: MangaNameBrushToolKey = tool === 'hand' ? lastDrawTool : tool;
+  const currentBrushSizePx = toolSizes[activeDrawToolKey];
+
+  const handleChangeActiveToolSizePx = useCallback(
+    (nextPx: number) => {
+      const clamped = clampBrushSizePx(nextPx, DEFAULT_MANGA_NAME_TOOL_SIZES[activeDrawToolKey]);
+      setToolSizes((prev) => {
+        if (prev[activeDrawToolKey] === clamped) return prev;
+        const updated = { ...prev, [activeDrawToolKey]: clamped };
+        savePersistedToolSizes(MANGA_NAME_BRUSH_SIZES_STORAGE_KEY, updated);
+        return updated;
+      });
+    },
+    [activeDrawToolKey]
+  );
+  const [tonePattern, setTonePattern] = useState<MangaTonePatternId>('dot_medium');
   const [showGuide, setShowGuide] = useState<boolean>(true);
   const [showBubbles, setShowBubbles] = useState<boolean>(true);
   const [bubbleMoveMode, setBubbleMoveMode] = useState<boolean>(false);
@@ -251,17 +322,44 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
   const [confirmClear, setConfirmClear] = useState<boolean>(false);
   const [undoCount, setUndoCount] = useState<number>(0);
 
+  // 配置案B + Option 2 + フキダシ方式② state
+  const [rightTab, setRightTab] = useState<MangaNameRightTab>('layers');
+  const [showMobileRightDrawer, setShowMobileRightDrawer] = useState<boolean>(false);
+  const [layers, setLayers] = useState<MangaNameLayerAsset[]>(() => createDefaultMangaNameLayers());
+  const [activeLayerId, setActiveLayerId] = useState<string>('layer_ink');
+  const [templateBubbles, setTemplateBubbles] = useState<MangaNameTemplateBubble[]>([]);
+  const [bubbleDrawMode, setBubbleDrawMode] = useState<BubbleDrawMode>('template');
+  const [activeBubbleShape, setActiveBubbleShape] = useState<MangaNameBubbleShape>('oval');
+  const [selectedTemplateBubbleId, setSelectedTemplateBubbleId] = useState<string | null>(null);
+  const [draftTemplateRect, setDraftTemplateRect] = useState<{
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  } | null>(null);
+
+  // 方式案③（ハイブリッド）+ Options 1-4: Hand-drawn speech bubble white-fill state
+  const [handBubbleFillMode, setHandBubbleFillMode] =
+    useState<HandBubbleFillMode>('realtime_pen');
+  const [bubbleGapClosePx, setBubbleGapClosePx] = useState<BubbleGapCloseLevel>(8);
+  const [bubbleAutoMerge, setBubbleAutoMerge] = useState<boolean>(true);
+  const [bubbleFillOpacity, setBubbleFillOpacity] = useState<BubbleFillOpacityPreset>(1);
+  const [bubbleBucketTool, setBubbleBucketTool] = useState<BubbleBucketToolMode>('none');
+
   // Option 2: Tracing underlay state
   const [showUnderlayPicker, setShowUnderlayPicker] = useState<boolean>(false);
   const [underlayGroupFilter, setUnderlayGroupFilter] = useState<'all' | 'idea' | 'illustration' | 'character'>('all');
   const [underlay, setUnderlay] = useState<UnderlayItem | null>(null);
   const [underlayOpacity, setUnderlayOpacity] = useState<number>(35);
 
-  // Menus & Modals
+  // Menus & Modals (+ Option 4 draft exclusion)
   const [showRegisterMenu, setShowRegisterMenu] = useState<boolean>(false);
   const [showExportMenu, setShowExportMenu] = useState<boolean>(false);
   const [bakeBubblesOnOutput, setBakeBubblesOnOutput] = useState<boolean>(true);
   const [bakeGuideOnOutput, setBakeGuideOnOutput] = useState<boolean>(false);
+  const [excludeDraftOnOutput, setExcludeDraftOnOutput] = useState<boolean>(false);
+  const [excludeDraftInSpread, setExcludeDraftInSpread] = useState<boolean>(false);
+  const [draftExcludedPageUrls, setDraftExcludedPageUrls] = useState<Record<number, string>>({});
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [printSheetOpen, setPrintSheetOpen] = useState<boolean>(false);
   const [printIncludeNotes, setPrintIncludeNotes] = useState<boolean>(true);
@@ -297,6 +395,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
 
   // Canvas & viewport refs
   const drawCanvasRef = useRef<HTMLCanvasElement>(null);
+  const brushCursorRef = useRef<HTMLDivElement>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const guideCanvasRef = useRef<HTMLCanvasElement>(null);
   const canvasStageRef = useRef<HTMLDivElement>(null);
@@ -309,18 +408,44 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
   const drawZoomMenuRef = useRef<HTMLDivElement>(null);
   const spreadZoomMenuRef = useRef<HTMLDivElement>(null);
 
-  // Stroke / Undo / Pan refs
+  // Multi-layer offscreen canvases & live refs
+  const layerCanvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const layersRef = useRef<MangaNameLayerAsset[]>(layers);
+  const templateBubblesRef = useRef<MangaNameTemplateBubble[]>(templateBubbles);
+  const activeLayerIdRef = useRef<string>(activeLayerId);
+  layersRef.current = layers;
+  templateBubblesRef.current = templateBubbles;
+  activeLayerIdRef.current = activeLayerId;
+
+  // Stroke / Undo / Pan / Template-Bubble drag refs
   const activeStrokeRef = useRef<{
     pointerId: number;
+    layerId: string;
     tool: Exclude<DrawTool, 'hand'>;
     color: string;
+    tonePattern: MangaTonePatternId;
     lineWidth: number;
     opacity: number;
     points: StrokePoint[];
     lineStart: StrokePoint | null;
     lastLineEnd: StrokePoint | null;
+    bubbleFillMode?: HandBubbleFillMode;
+    bubbleAutoMerge?: boolean;
+    bubbleFillOpacity?: number;
+    bubbleGapClosePx?: number;
   } | null>(null);
-  const undoStackRef = useRef<ImageData[]>([]);
+  const undoStackRef = useRef<
+    Array<
+      | { kind: 'raster'; layerId: string; imageData: ImageData }
+      | { kind: 'bubbles'; templateBubbles: MangaNameTemplateBubble[] }
+      | {
+          kind: 'raster_and_bubbles';
+          layerId: string;
+          imageData: ImageData;
+          templateBubbles: MangaNameTemplateBubble[];
+        }
+    >
+  >([]);
   const lastLoadedDataUrlRef = useRef<string | null>(null);
   const panStateRef = useRef<{
     viewport: HTMLDivElement;
@@ -336,6 +461,44 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
     speechIndex: number;
     pointerId: number;
   } | null>(null);
+  const templateDragRef = useRef<
+    | {
+        mode: 'create';
+        pointerId: number;
+        layerId: string;
+        startX: number;
+        startY: number;
+        currX: number;
+        currY: number;
+      }
+    | {
+        mode: 'move';
+        pointerId: number;
+        bubbleId: string;
+        startX: number;
+        startY: number;
+        origX: number;
+        origY: number;
+        origTailX: number;
+        origTailY: number;
+        moved: boolean;
+      }
+    | {
+        mode: 'resize';
+        pointerId: number;
+        bubbleId: string;
+        startX: number;
+        startY: number;
+        origW: number;
+        origH: number;
+      }
+    | {
+        mode: 'tail';
+        pointerId: number;
+        bubbleId: string;
+      }
+    | null
+  >(null);
 
   // Persist zoom state in sessionStorage (Option 4)
   useEffect(() => {
@@ -702,11 +865,41 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
     [underlayItems, underlayGroupFilter]
   );
 
-  // Count pages that have drawing data
+  // Count pages that have drawing data (flattened, layered, or template bubbles)
   const drawnPageCount = useMemo(
-    () => (scene.mangaNamePages ?? []).filter((p) => Boolean(p.dataUrl)).length,
+    () =>
+      (scene.mangaNamePages ?? []).filter(
+        (p) =>
+          Boolean(p.dataUrl) ||
+          Boolean(p.templateBubbles?.length) ||
+          Boolean(p.layers?.some((l) => Boolean(l.dataUrl)))
+      ).length,
     [scene.mangaNamePages]
   );
+
+  // Active layer helper & template bubble interactive mode flag
+  const activeLayer = useMemo(
+    () => layers.find((l) => l.id === activeLayerId) ?? layers[layers.length - 1],
+    [layers, activeLayerId]
+  );
+
+  const isTemplateBubbleInteractive =
+    studioMode === 'draw' &&
+    activeLayer?.kind === 'bubble' &&
+    bubbleDrawMode === 'template' &&
+    !bubbleMoveMode &&
+    !isHandPanActive;
+
+  const isBubbleHandMode =
+    studioMode === 'draw' &&
+    activeLayer?.kind === 'bubble' &&
+    bubbleDrawMode === 'hand' &&
+    !bubbleMoveMode &&
+    !isHandPanActive;
+
+  const activeBubbleBucketTool: BubbleBucketToolMode = isBubbleHandMode
+    ? bubbleBucketTool
+    : 'none';
 
   // Helper to commit partial changes to current page's MangaNamePageAsset
   const commitNameAssetPatch = useCallback(
@@ -719,6 +912,8 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
         height: existing?.height ?? MANGA_NAME_CANVAS_HEIGHT,
         guideTemplate: existing?.guideTemplate ?? 'grid_5',
         bubbles: existing?.bubbles,
+        layers: existing?.layers,
+        templateBubbles: existing?.templateBubbles,
         linkedIllustrationId: existing?.linkedIllustrationId,
         ...patch,
       };
@@ -729,6 +924,123 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
       });
     },
     [scene, activePageIndex, onUpdateScene]
+  );
+
+  // Offscreen canvas helper per layer
+  const ensureOffscreenLayerCanvas = useCallback((layerId: string): HTMLCanvasElement => {
+    let c = layerCanvasesRef.current.get(layerId);
+    if (!c) {
+      c = document.createElement('canvas');
+      c.width = MANGA_NAME_CANVAS_WIDTH;
+      c.height = MANGA_NAME_CANVAS_HEIGHT;
+      layerCanvasesRef.current.set(layerId, c);
+    }
+    return c;
+  }, []);
+
+  // Re-composite visible layers + template bubbles + optional live stroke preview onto display canvas
+  const redrawCompositeCanvas = useCallback(
+    (
+      overrideLayers?: readonly MangaNameLayerAsset[],
+      overrideBubbles?: readonly MangaNameTemplateBubble[],
+      activePreview?: ActiveLayerPreviewOverlay | null
+    ) => {
+      const canvas = drawCanvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      compositeMangaNameLayersToContext({
+        ctx,
+        width: MANGA_NAME_CANVAS_WIDTH,
+        height: MANGA_NAME_CANVAS_HEIGHT,
+        layers: overrideLayers ?? layersRef.current,
+        layerSources: layerCanvasesRef.current,
+        templateBubbles: overrideBubbles ?? templateBubblesRef.current,
+        excludeDraft: false,
+        fillWhiteBackground: false,
+        activePreview: activePreview ?? null,
+      });
+    },
+    []
+  );
+
+  // Build asset fingerprint to detect external page changes without re-hydrating own saves
+  const buildAssetLoadKey = useCallback(
+    (sceneId: string, pageIdx: number, asset?: MangaNamePageAsset): string => {
+      const d = asset?.dataUrl ?? '';
+      const lSig = (asset?.layers ?? [])
+        .map((l) => `${l.id}:${l.visible ? 1 : 0}:${l.opacity}:${l.blendMode}:${l.dataUrl.length}`)
+        .join('|');
+      const bSig = (asset?.templateBubbles ?? []).length;
+      return `${sceneId}:${pageIdx}:${d.length}:${d.slice(-16)}:${lSig}:${bSig}`;
+    },
+    []
+  );
+
+  // Persist current multi-layer state + flattened composite to scene.mangaNamePages
+  const persistLayeredPageToScene = useCallback(
+    (opts?: {
+      nextLayers?: MangaNameLayerAsset[];
+      nextTemplateBubbles?: MangaNameTemplateBubble[];
+      dirtyLayerIds?: string[];
+    }) => {
+      const baseLayers = opts?.nextLayers ?? layersRef.current;
+      const baseBubbles = opts?.nextTemplateBubbles ?? templateBubblesRef.current;
+      const dirtySet = new Set(opts?.dirtyLayerIds ?? []);
+
+      const updatedLayers = baseLayers.map((layer) => {
+        if (!dirtySet.has(layer.id)) return layer;
+        const off = layerCanvasesRef.current.get(layer.id);
+        if (!off || isCanvasCompletelyBlank(off)) {
+          return { ...layer, dataUrl: '' };
+        }
+        return { ...layer, dataUrl: off.toDataURL('image/webp', 0.86) };
+      });
+
+      layersRef.current = updatedLayers;
+      templateBubblesRef.current = baseBubbles;
+      setLayers(updatedLayers);
+      setTemplateBubbles(baseBubbles);
+
+      redrawCompositeCanvas(updatedLayers, baseBubbles, null);
+
+      const hasAnyVisibleContent =
+        updatedLayers.some((l) => l.visible && Boolean(l.dataUrl)) ||
+        baseBubbles.some((b) => updatedLayers.find((l) => l.id === b.layerId)?.visible);
+
+      const displayCanvas = drawCanvasRef.current;
+      const flattenedDataUrl =
+        hasAnyVisibleContent && displayCanvas ? displayCanvas.toDataURL('image/webp', 0.86) : '';
+
+      const nextPatch: Partial<MangaNamePageAsset> = {
+        dataUrl: flattenedDataUrl,
+        width: MANGA_NAME_CANVAS_WIDTH,
+        height: MANGA_NAME_CANVAS_HEIGHT,
+        layers: updatedLayers,
+        templateBubbles: baseBubbles.length > 0 ? baseBubbles : undefined,
+      };
+
+      const simulatedAsset: MangaNamePageAsset = {
+        pageIndex: activePageIndex,
+        dataUrl: flattenedDataUrl,
+        layers: updatedLayers,
+        templateBubbles: baseBubbles.length > 0 ? baseBubbles : undefined,
+      };
+      lastLoadedDataUrlRef.current = buildAssetLoadKey(
+        scene.sceneId,
+        activePageIndex,
+        simulatedAsset
+      );
+
+      commitNameAssetPatch(nextPatch);
+    },
+    [
+      scene.sceneId,
+      activePageIndex,
+      buildAssetLoadKey,
+      commitNameAssetPatch,
+      redrawCompositeCanvas,
+    ]
   );
 
   // Render guide overlay canvas
@@ -748,122 +1060,543 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
     );
   }, [showGuide, currentGuideId, binding, studioMode]);
 
-  // Load current page's drawing onto main canvas when switching pages/scene/returning to draw mode
+  // Hydrate current page's multi-layer offscreen canvases when switching pages/scene/mode
   useEffect(() => {
     if (studioMode !== 'draw') return;
-    const canvas = drawCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const targetUrl = currentNameAsset?.dataUrl ?? '';
-    const loadKey = `${scene.sceneId}:${activePageIndex}:${targetUrl.length}:${targetUrl.slice(-24)}`;
+    const loadKey = buildAssetLoadKey(scene.sceneId, activePageIndex, currentNameAsset);
     if (lastLoadedDataUrlRef.current === loadKey) return;
     lastLoadedDataUrlRef.current = loadKey;
 
     activeStrokeRef.current = null;
+    templateDragRef.current = null;
     clearCanvas2D(previewCanvasRef.current);
     undoStackRef.current = [];
     setUndoCount(0);
     setConfirmClear(false);
     setSelectedBubbleId(null);
+    setSelectedTemplateBubbleId(null);
+    setDraftTemplateRect(null);
 
-    ctx.clearRect(0, 0, MANGA_NAME_CANVAS_WIDTH, MANGA_NAME_CANVAS_HEIGHT);
-    if (!targetUrl) return;
+    const hydratedLayers = resolvePageLayers(currentNameAsset);
+    const hydratedBubbles = currentNameAsset?.templateBubbles ?? [];
+
+    layersRef.current = hydratedLayers;
+    templateBubblesRef.current = hydratedBubbles;
+    setLayers(hydratedLayers);
+    setTemplateBubbles(hydratedBubbles);
+
+    // Keep currently active layer ID if present on the new page, else prefer ink layer
+    const nextActiveId = hydratedLayers.some((l) => l.id === activeLayerIdRef.current)
+      ? activeLayerIdRef.current
+      : hydratedLayers.find((l) => l.kind === 'ink')?.id ??
+        hydratedLayers[hydratedLayers.length - 1]?.id ??
+        'layer_ink';
+    activeLayerIdRef.current = nextActiveId;
+    setActiveLayerId(nextActiveId);
+
+    // Rebuild offscreen canvases for this page
+    const nextMap = new Map<string, HTMLCanvasElement>();
+    hydratedLayers.forEach((layer) => {
+      const c = document.createElement('canvas');
+      c.width = MANGA_NAME_CANVAS_WIDTH;
+      c.height = MANGA_NAME_CANVAS_HEIGHT;
+      nextMap.set(layer.id, c);
+    });
+    layerCanvasesRef.current = nextMap;
+
+    // Immediately draw (handles blank layers + template bubbles synchronously)
+    redrawCompositeCanvas(hydratedLayers, hydratedBubbles, null);
 
     let cancelled = false;
-    const img = new Image();
-    img.onload = () => {
-      if (cancelled) return;
-      ctx.clearRect(0, 0, MANGA_NAME_CANVAS_WIDTH, MANGA_NAME_CANVAS_HEIGHT);
-      const scale = Math.min(
-        MANGA_NAME_CANVAS_WIDTH / img.naturalWidth,
-        MANGA_NAME_CANVAS_HEIGHT / img.naturalHeight
-      );
-      const drawW = img.naturalWidth * scale;
-      const drawH = img.naturalHeight * scale;
-      ctx.drawImage(
-        img,
-        (MANGA_NAME_CANVAS_WIDTH - drawW) / 2,
-        (MANGA_NAME_CANVAS_HEIGHT - drawH) / 2,
-        drawW,
-        drawH
-      );
-    };
-    img.src = targetUrl;
+    const layersWithImages = hydratedLayers.filter((l) => Boolean(l.dataUrl));
+    if (layersWithImages.length === 0) return;
+
+    Promise.all(
+      layersWithImages.map(
+        (layer) =>
+          new Promise<void>((resolve) => {
+            const img = new Image();
+            img.onload = () => {
+              if (cancelled) {
+                resolve();
+                return;
+              }
+              const off = nextMap.get(layer.id);
+              const offCtx = off?.getContext('2d');
+              if (offCtx) {
+                offCtx.clearRect(0, 0, MANGA_NAME_CANVAS_WIDTH, MANGA_NAME_CANVAS_HEIGHT);
+                const scale = Math.min(
+                  MANGA_NAME_CANVAS_WIDTH / img.naturalWidth,
+                  MANGA_NAME_CANVAS_HEIGHT / img.naturalHeight
+                );
+                const drawW = img.naturalWidth * scale;
+                const drawH = img.naturalHeight * scale;
+                offCtx.drawImage(
+                  img,
+                  (MANGA_NAME_CANVAS_WIDTH - drawW) / 2,
+                  (MANGA_NAME_CANVAS_HEIGHT - drawH) / 2,
+                  drawW,
+                  drawH
+                );
+              }
+              resolve();
+            };
+            img.onerror = () => resolve();
+            img.src = layer.dataUrl;
+          })
+      )
+    ).then(() => {
+      if (!cancelled) {
+        redrawCompositeCanvas(hydratedLayers, hydratedBubbles, null);
+      }
+    });
+
     return () => {
       cancelled = true;
     };
-  }, [scene.sceneId, activePageIndex, currentNameAsset?.dataUrl, studioMode]);
+  }, [
+    scene.sceneId,
+    activePageIndex,
+    currentNameAsset,
+    studioMode,
+    buildAssetLoadKey,
+    redrawCompositeCanvas,
+  ]);
 
-  // Save current drawing canvas to scene.mangaNamePages
-  const persistCanvasToScene = useCallback(() => {
-    const canvas = drawCanvasRef.current;
-    if (!canvas) return;
-    const dataUrl = canvas.toDataURL('image/webp', 0.86);
-    const loadKey = `${scene.sceneId}:${activePageIndex}:${dataUrl.length}:${dataUrl.slice(-24)}`;
-    lastLoadedDataUrlRef.current = loadKey;
-    commitNameAssetPatch({
-      dataUrl,
-      width: MANGA_NAME_CANVAS_WIDTH,
-      height: MANGA_NAME_CANVAS_HEIGHT,
+  // Option 4: Compute cached draft-excluded page previews for Spread Reader & Print Sheet
+  useEffect(() => {
+    if (!excludeDraftInSpread || (studioMode !== 'spread' && !printSheetOpen)) return;
+    let cancelled = false;
+
+    const computeDraftFreePages = async () => {
+      const nextUrls: Record<number, string> = {};
+      for (let idx = 0; idx < pages.length; idx++) {
+        const asset = getMangaNameForPage(scene, idx);
+        if (!asset || !hasAnyDraftContent(asset)) continue;
+        try {
+          const composed = await composeMangaNamePageDataUrl(
+            {
+              page: pages[idx],
+              pageNumber: startPage + idx,
+              nameAsset: asset,
+              binding,
+              characters,
+              worldSettings,
+              activeMode,
+              includeGuide: false,
+              includeBubbles: false,
+              excludeDraft: true,
+              includePageNumber: false,
+            },
+            'image/webp'
+          );
+          if (!cancelled) {
+            nextUrls[idx] = composed;
+          }
+        } catch {
+          // Ignore failed page preview
+        }
+      }
+      if (!cancelled) {
+        setDraftExcludedPageUrls(nextUrls);
+      }
+    };
+
+    void computeDraftFreePages();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    excludeDraftInSpread,
+    studioMode,
+    printSheetOpen,
+    pages,
+    scene,
+    startPage,
+    binding,
+    characters,
+    worldSettings,
+    activeMode,
+  ]);
+
+  // Unified Undo Snapshot Helpers
+  const pushRasterUndoSnapshot = useCallback(
+    (layerId: string) => {
+      const off = ensureOffscreenLayerCanvas(layerId);
+      const ctx = off.getContext('2d');
+      if (!ctx) return;
+      const snap = ctx.getImageData(0, 0, MANGA_NAME_CANVAS_WIDTH, MANGA_NAME_CANVAS_HEIGHT);
+      undoStackRef.current.push({ kind: 'raster', layerId, imageData: snap });
+      if (undoStackRef.current.length > MAX_UNDO_STEPS) {
+        undoStackRef.current.shift();
+      }
+      setUndoCount(undoStackRef.current.length);
+    },
+    [ensureOffscreenLayerCanvas]
+  );
+
+  const pushBubblesUndoSnapshot = useCallback(() => {
+    undoStackRef.current.push({
+      kind: 'bubbles',
+      templateBubbles: templateBubblesRef.current.map((b) => ({ ...b })),
     });
-  }, [scene.sceneId, activePageIndex, commitNameAssetPatch]);
-
-  const pushUndoSnapshot = useCallback(() => {
-    const canvas = drawCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    const snap = ctx.getImageData(0, 0, MANGA_NAME_CANVAS_WIDTH, MANGA_NAME_CANVAS_HEIGHT);
-    undoStackRef.current.push(snap);
     if (undoStackRef.current.length > MAX_UNDO_STEPS) {
       undoStackRef.current.shift();
     }
     setUndoCount(undoStackRef.current.length);
   }, []);
 
+  const pushRasterAndBubblesUndoSnapshot = useCallback(
+    (layerId: string) => {
+      const off = ensureOffscreenLayerCanvas(layerId);
+      const ctx = off.getContext('2d');
+      if (!ctx) return;
+      const snap = ctx.getImageData(0, 0, MANGA_NAME_CANVAS_WIDTH, MANGA_NAME_CANVAS_HEIGHT);
+      undoStackRef.current.push({
+        kind: 'raster_and_bubbles',
+        layerId,
+        imageData: snap,
+        templateBubbles: templateBubblesRef.current.map((b) => ({ ...b })),
+      });
+      if (undoStackRef.current.length > MAX_UNDO_STEPS) {
+        undoStackRef.current.shift();
+      }
+      setUndoCount(undoStackRef.current.length);
+    },
+    [ensureOffscreenLayerCanvas]
+  );
+
   const handleUndo = useCallback(() => {
     activeStrokeRef.current = null;
+    templateDragRef.current = null;
     clearCanvas2D(previewCanvasRef.current);
-    const canvas = drawCanvasRef.current;
-    if (!canvas || undoStackRef.current.length === 0) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    const prevSnap = undoStackRef.current.pop();
-    if (!prevSnap) return;
-    ctx.putImageData(prevSnap, 0, 0);
-    setUndoCount(undoStackRef.current.length);
-    persistCanvasToScene();
-  }, [persistCanvasToScene]);
+    if (undoStackRef.current.length === 0) return;
 
-  const handleClearCanvas = () => {
+    const entry = undoStackRef.current.pop();
+    if (!entry) return;
+    setUndoCount(undoStackRef.current.length);
+
+    if (entry.kind === 'raster') {
+      const off = ensureOffscreenLayerCanvas(entry.layerId);
+      const ctx = off.getContext('2d');
+      if (ctx) {
+        ctx.putImageData(entry.imageData, 0, 0);
+      }
+      persistLayeredPageToScene({ dirtyLayerIds: [entry.layerId] });
+    } else if (entry.kind === 'bubbles') {
+      persistLayeredPageToScene({ nextTemplateBubbles: entry.templateBubbles });
+    } else {
+      const off = ensureOffscreenLayerCanvas(entry.layerId);
+      const ctx = off.getContext('2d');
+      if (ctx) {
+        ctx.putImageData(entry.imageData, 0, 0);
+      }
+      persistLayeredPageToScene({
+        nextTemplateBubbles: entry.templateBubbles,
+        dirtyLayerIds: [entry.layerId],
+      });
+    }
+  }, [ensureOffscreenLayerCanvas, persistLayeredPageToScene]);
+
+  // Guard helper to verify active layer is editable
+  const ensureActiveLayerEditable = useCallback((): MangaNameLayerAsset | null => {
+    const target =
+      layersRef.current.find((l) => l.id === activeLayerIdRef.current) ??
+      layersRef.current[layersRef.current.length - 1];
+    if (!target) return null;
+    if (target.locked) {
+      showToast(`「${target.name}」はロックされています。右パネルでロックを解除してください。`);
+      return null;
+    }
+    if (!target.visible) {
+      showToast(`「${target.name}」は非表示です。目のアイコンで表示をオンにしてください。`);
+      return null;
+    }
+    return target;
+  }, [showToast]);
+
+  // Layer Management Handlers (Option 2)
+  const handleSelectLayer = useCallback((layerId: string) => {
+    activeLayerIdRef.current = layerId;
+    setActiveLayerId(layerId);
+    setSelectedTemplateBubbleId(null);
+    setBubbleBucketTool('none');
+    const chosen = layersRef.current.find((l) => l.id === layerId);
+    if (chosen?.kind === 'tone') {
+      setTool('marker');
+    } else if (chosen?.kind === 'draft' && tool === 'eraser') {
+      setTool('pen');
+    }
+  }, [tool]);
+
+  const handleAddLayer = useCallback(
+    (kind: MangaNameLayerKind) => {
+      if (layersRef.current.length >= MAX_MANGA_NAME_LAYERS) {
+        showToast(`レイヤーは最大 ${MAX_MANGA_NAME_LAYERS} 枚まで追加できます。`);
+        return;
+      }
+      const sameKindCount = layersRef.current.filter((l) => l.kind === kind).length;
+      const baseName = MANGA_LAYER_KIND_META[kind].defaultName;
+      const name = sameKindCount > 0 ? `${baseName} ${sameKindCount + 1}` : baseName;
+      const created = createMangaNameLayer(kind, { name });
+      ensureOffscreenLayerCanvas(created.id);
+
+      // Insert right above the currently active layer
+      const activeIdx = layersRef.current.findIndex((l) => l.id === activeLayerIdRef.current);
+      const nextLayers = [...layersRef.current];
+      const insertAt = activeIdx >= 0 ? activeIdx + 1 : nextLayers.length;
+      nextLayers.splice(insertAt, 0, created);
+
+      activeLayerIdRef.current = created.id;
+      setActiveLayerId(created.id);
+      if (kind === 'tone') setTool('marker');
+      persistLayeredPageToScene({ nextLayers });
+      showToast(`レイヤー「${created.name}」を追加しました。`);
+    },
+    [ensureOffscreenLayerCanvas, persistLayeredPageToScene, showToast]
+  );
+
+  const handleDeleteLayer = useCallback(
+    (layerId: string) => {
+      if (layersRef.current.length <= 1) {
+        showToast('最後の1枚のレイヤーは削除できません。');
+        return;
+      }
+      const target = layersRef.current.find((l) => l.id === layerId);
+      const nextLayers = layersRef.current.filter((l) => l.id !== layerId);
+      const nextBubbles = templateBubblesRef.current.filter((b) => b.layerId !== layerId);
+      layerCanvasesRef.current.delete(layerId);
+
+      if (activeLayerIdRef.current === layerId) {
+        const fallbackId = nextLayers[nextLayers.length - 1].id;
+        activeLayerIdRef.current = fallbackId;
+        setActiveLayerId(fallbackId);
+      }
+      if (selectedTemplateBubbleId && !nextBubbles.some((b) => b.id === selectedTemplateBubbleId)) {
+        setSelectedTemplateBubbleId(null);
+      }
+
+      persistLayeredPageToScene({ nextLayers, nextTemplateBubbles: nextBubbles });
+      if (target) showToast(`レイヤー「${target.name}」を削除しました。`);
+    },
+    [persistLayeredPageToScene, selectedTemplateBubbleId, showToast]
+  );
+
+  const handleUpdateLayerMeta = useCallback(
+    (
+      layerId: string,
+      patch: Partial<
+        Pick<MangaNameLayerAsset, 'name' | 'visible' | 'locked' | 'opacity' | 'blendMode'>
+      >
+    ) => {
+      const nextLayers = layersRef.current.map((l) =>
+        l.id === layerId ? { ...l, ...patch } : l
+      );
+      persistLayeredPageToScene({ nextLayers });
+    },
+    [persistLayeredPageToScene]
+  );
+
+  const handleReorderLayer = useCallback(
+    (sourceId: string, targetId: string, dropPosition: 'above' | 'below') => {
+      const nextLayers = reorderMangaNameLayers(
+        layersRef.current,
+        sourceId,
+        targetId,
+        dropPosition
+      );
+      persistLayeredPageToScene({ nextLayers });
+    },
+    [persistLayeredPageToScene]
+  );
+
+  const handleClearCanvas = useCallback(() => {
     activeStrokeRef.current = null;
     clearCanvas2D(previewCanvasRef.current);
-    const canvas = drawCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    const target = ensureActiveLayerEditable();
+    if (!target) {
+      setConfirmClear(false);
+      return;
+    }
+    const off = ensureOffscreenLayerCanvas(target.id);
+    const ctx = off.getContext('2d');
     if (!ctx) return;
-    pushUndoSnapshot();
-    ctx.clearRect(0, 0, MANGA_NAME_CANVAS_WIDTH, MANGA_NAME_CANVAS_HEIGHT);
-    setConfirmClear(false);
-    const loadKey = `${scene.sceneId}:${activePageIndex}:0:`;
-    lastLoadedDataUrlRef.current = loadKey;
-    commitNameAssetPatch({ dataUrl: '' });
-  };
 
-  // Stamp panel guide template directly onto drawing canvas as ink lines
+    const hasOwnedBubbles = templateBubblesRef.current.some((b) => b.layerId === target.id);
+    if (hasOwnedBubbles) {
+      pushRasterAndBubblesUndoSnapshot(target.id);
+    } else {
+      pushRasterUndoSnapshot(target.id);
+    }
+
+    ctx.clearRect(0, 0, MANGA_NAME_CANVAS_WIDTH, MANGA_NAME_CANVAS_HEIGHT);
+    const nextBubbles = hasOwnedBubbles
+      ? templateBubblesRef.current.filter((b) => b.layerId !== target.id)
+      : templateBubblesRef.current;
+
+    setConfirmClear(false);
+    setSelectedTemplateBubbleId(null);
+    persistLayeredPageToScene({
+      nextTemplateBubbles: nextBubbles,
+      dirtyLayerIds: [target.id],
+    });
+    showToast(`「${target.name}」レイヤーをクリアしました。`);
+  }, [
+    ensureActiveLayerEditable,
+    ensureOffscreenLayerCanvas,
+    pushRasterAndBubblesUndoSnapshot,
+    pushRasterUndoSnapshot,
+    persistLayeredPageToScene,
+    showToast,
+  ]);
+
+  // Template Bubble Actions (フキダシ方式② + Options 3 & 5)
+  const handleInsertTemplateBubbleAtCenter = useCallback(
+    (shape: MangaNameBubbleShape) => {
+      const target = ensureActiveLayerEditable();
+      if (!target) return;
+      pushBubblesUndoSnapshot();
+      const offset = (templateBubblesRef.current.length % 5) * 0.025;
+      const created = createTemplateBubble({
+        layerId: target.id,
+        shape,
+        x: Math.min(0.82, 0.5 + offset),
+        y: Math.min(0.82, 0.35 + offset),
+      });
+      const nextBubbles = [...templateBubblesRef.current, created];
+      setSelectedTemplateBubbleId(created.id);
+      persistLayeredPageToScene({ nextTemplateBubbles: nextBubbles });
+    },
+    [ensureActiveLayerEditable, pushBubblesUndoSnapshot, persistLayeredPageToScene]
+  );
+
+  const handleUpdateTemplateBubble = useCallback(
+    (bubbleId: string, patch: Partial<MangaNameTemplateBubble>) => {
+      const nextBubbles = templateBubblesRef.current.map((b) =>
+        b.id === bubbleId ? { ...b, ...patch } : b
+      );
+      persistLayeredPageToScene({ nextTemplateBubbles: nextBubbles });
+    },
+    [persistLayeredPageToScene]
+  );
+
+  const handleDeleteTemplateBubble = useCallback(
+    (bubbleId: string) => {
+      const target = ensureActiveLayerEditable();
+      if (!target) return;
+      pushBubblesUndoSnapshot();
+      const nextBubbles = templateBubblesRef.current.filter((b) => b.id !== bubbleId);
+      if (selectedTemplateBubbleId === bubbleId) {
+        setSelectedTemplateBubbleId(null);
+      }
+      persistLayeredPageToScene({ nextTemplateBubbles: nextBubbles });
+    },
+    [
+      ensureActiveLayerEditable,
+      pushBubblesUndoSnapshot,
+      selectedTemplateBubbleId,
+      persistLayeredPageToScene,
+    ]
+  );
+
+  // Hybrid Rasterize: bake selected template bubble into bubble layer's raster canvas
+  const handleRasterizeTemplateBubble = useCallback(
+    (bubbleId: string) => {
+      const bubble = templateBubblesRef.current.find((b) => b.id === bubbleId);
+      if (!bubble) return;
+      const target = ensureActiveLayerEditable();
+      if (!target) return;
+
+      const off = ensureOffscreenLayerCanvas(bubble.layerId);
+      const ctx = off.getContext('2d');
+      if (!ctx) return;
+
+      pushRasterAndBubblesUndoSnapshot(bubble.layerId);
+      renderTemplateBubbleOnCanvas(
+        ctx,
+        MANGA_NAME_CANVAS_WIDTH,
+        MANGA_NAME_CANVAS_HEIGHT,
+        bubble
+      );
+      const nextBubbles = templateBubblesRef.current.filter((b) => b.id !== bubbleId);
+      setSelectedTemplateBubbleId(null);
+      persistLayeredPageToScene({
+        nextTemplateBubbles: nextBubbles,
+        dirtyLayerIds: [bubble.layerId],
+      });
+      showToast('テンプレートフキダシを手書き層へ統合しました（消しゴム・ペンで加工できます）。');
+    },
+    [
+      ensureActiveLayerEditable,
+      ensureOffscreenLayerCanvas,
+      pushRasterAndBubblesUndoSnapshot,
+      persistLayeredPageToScene,
+      showToast,
+    ]
+  );
+
+  // Option 5: Import current page's script speeches into editable template bubbles
+  const handleImportScriptSpeechesToTemplate = useCallback(() => {
+    if (!currentPage) return;
+    const target = ensureActiveLayerEditable();
+    if (!target) return;
+    const res = convertScriptSpeechesToTemplateBubbles({
+      page: currentPage,
+      binding,
+      guideId: currentGuideId,
+      targetLayerId: target.id,
+      characters,
+      worldSettings,
+      activeMode,
+      existingPlacements: currentNameAsset?.bubbles,
+      existingTemplateBubbles: templateBubblesRef.current,
+    });
+
+    if (res.addedCount === 0) {
+      showToast(
+        res.skippedCount > 0
+          ? 'このページの脚本セリフはすべて取り込み済みです。'
+          : '取り込めるセリフがありません。'
+      );
+      return;
+    }
+
+    pushBubblesUndoSnapshot();
+    const lastAdded = res.bubbles[res.bubbles.length - 1];
+    if (lastAdded) setSelectedTemplateBubbleId(lastAdded.id);
+    persistLayeredPageToScene({ nextTemplateBubbles: res.bubbles });
+    showToast(
+      `脚本セリフ ${res.addedCount}件をテンプレートフキダシに取り込みました${
+        res.skippedCount > 0 ? `（重複 ${res.skippedCount}件スキップ）` : ''
+      }。`
+    );
+  }, [
+    currentPage,
+    ensureActiveLayerEditable,
+    binding,
+    currentGuideId,
+    characters,
+    worldSettings,
+    activeMode,
+    currentNameAsset?.bubbles,
+    pushBubblesUndoSnapshot,
+    persistLayeredPageToScene,
+    showToast,
+  ]);
+
+  // Stamp panel guide template directly onto active layer as ink lines
   const handleStampGuideToCanvas = () => {
-    const canvas = drawCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    const target = ensureActiveLayerEditable();
+    if (!target) return;
+    const off = ensureOffscreenLayerCanvas(target.id);
+    const ctx = off.getContext('2d');
     if (!ctx) return;
     const tpl = MANGA_NAME_GUIDE_TEMPLATES.find((t) => t.id === currentGuideId);
     if (!tpl || tpl.panels.length === 0) {
       showToast('無地以外のコマ割りテンプレートを選択すると枠線を転写できます。');
       return;
     }
-    pushUndoSnapshot();
+    pushRasterUndoSnapshot(target.id);
     ctx.save();
     ctx.strokeStyle = '#1e293b';
     ctx.lineWidth = 2.6;
@@ -878,20 +1611,21 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
       );
     });
     ctx.restore();
-    persistCanvasToScene();
-    showToast(`「${tpl.shortLabel}」のコマ枠をキャンバスへ転写しました。`);
+    persistLayeredPageToScene({ dirtyLayerIds: [target.id] });
+    showToast(`「${tpl.shortLabel}」のコマ枠を「${target.name}」へ転写しました。`);
   };
 
-  // Draw an external image (upload / drop / paste / underlay bake) onto the drawing canvas
+  // Draw an external image (upload / drop / paste / underlay bake) onto the active layer
   const drawDataUrlOntoCanvas = useCallback(
     (dataUrl: string, notice?: string) => {
-      const canvas = drawCanvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
+      const target = ensureActiveLayerEditable();
+      if (!target) return;
+      const off = ensureOffscreenLayerCanvas(target.id);
+      const ctx = off.getContext('2d');
       if (!ctx) return;
       const img = new Image();
       img.onload = () => {
-        pushUndoSnapshot();
+        pushRasterUndoSnapshot(target.id);
         const scale = Math.min(
           MANGA_NAME_CANVAS_WIDTH / img.naturalWidth,
           MANGA_NAME_CANVAS_HEIGHT / img.naturalHeight
@@ -905,12 +1639,18 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
           drawW,
           drawH
         );
-        persistCanvasToScene();
+        persistLayeredPageToScene({ dirtyLayerIds: [target.id] });
         if (notice) showToast(notice);
       };
       img.src = dataUrl;
     },
-    [pushUndoSnapshot, persistCanvasToScene, showToast]
+    [
+      ensureActiveLayerEditable,
+      ensureOffscreenLayerCanvas,
+      pushRasterUndoSnapshot,
+      persistLayeredPageToScene,
+      showToast,
+    ]
   );
 
   const handleImportImageFile = useCallback(
@@ -919,7 +1659,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
         const compressed = await compressImageFileToDataUrl(file);
         drawDataUrlOntoCanvas(
           compressed.dataUrl,
-          `P${currentPageNumber} のネームに画像を取り込みました。`
+          `P${currentPageNumber} のレイヤーに画像を取り込みました。`
         );
       } catch (err) {
         showToast(err instanceof Error ? err.message : '画像の読み込みに失敗しました。');
@@ -928,7 +1668,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
     [currentPageNumber, drawDataUrlOntoCanvas, showToast]
   );
 
-  // Keyboard shortcuts: Ctrl/Cmd+Z undo, Arrow keys in spread mode, Ctrl+V paste image
+  // Keyboard shortcuts: Ctrl/Cmd+Z undo, Delete selected template bubble, Arrow keys in spread mode, Ctrl+V paste image
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -938,6 +1678,17 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
         tag === 'SELECT' ||
         (e.target as HTMLElement | null)?.isContentEditable;
       if (isEditingText) return;
+
+      if (
+        studioMode === 'draw' &&
+        (e.key === 'Delete' || e.key === 'Backspace') &&
+        selectedTemplateBubbleId &&
+        isTemplateBubbleInteractive
+      ) {
+        e.preventDefault();
+        handleDeleteTemplateBubble(selectedTemplateBubbleId);
+        return;
+      }
 
       if (studioMode === 'draw' && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
         if (undoStackRef.current.length > 0) {
@@ -985,10 +1736,25 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
         }
       }
 
+      // Option 2: `[` / `]` brush size shortcut in draw mode
+      if (studioMode === 'draw') {
+        const sizeStepDir = resolveBrushSizeShortcutDirection(e);
+        if (sizeStepDir !== null) {
+          e.preventDefault();
+          setToolSizes((prev) => {
+            const nextVal = stepBrushSizePx(prev[activeDrawToolKey], sizeStepDir);
+            if (prev[activeDrawToolKey] === nextVal) return prev;
+            const updated = { ...prev, [activeDrawToolKey]: nextVal };
+            savePersistedToolSizes(MANGA_NAME_BRUSH_SIZES_STORAGE_KEY, updated);
+            return updated;
+          });
+          return;
+        }
+      }
+
       if (studioMode === 'spread') {
         if (e.key === 'ArrowLeft') {
           e.preventDefault();
-          // RTL: Left arrow advances to next spread; LTR: Left arrow goes back
           setSpreadCursor((prev) =>
             binding === 'rtl'
               ? Math.min(spreads.length - 1, prev + 1)
@@ -1013,6 +1779,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
 
     const handleWindowBlur = () => {
       setIsSpacePanning(false);
+      setIsCursorInsideCanvas(false);
       panStateRef.current = null;
       setIsPanningDrag(false);
       if (activeStrokeRef.current) {
@@ -1046,6 +1813,10 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
     studioMode,
     binding,
     spreads.length,
+    activeDrawToolKey,
+    selectedTemplateBubbleId,
+    isTemplateBubbleInteractive,
+    handleDeleteTemplateBubble,
     handleUndo,
     handleImportImageFile,
     applyDrawCustomZoom,
@@ -1054,7 +1825,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
     handleStepSpreadZoom,
   ]);
 
-  // Pointer drawing handlers (shared smooth Bézier engine + isolated temporary marker layer)
+  // Pointer drawing handlers (multi-layer offscreen canvas + screentone CanvasPattern)
   const getCanvasPoint = (e: React.PointerEvent<HTMLCanvasElement>): StrokePoint => {
     const canvas = drawCanvasRef.current;
     if (!canvas) return { x: 0, y: 0 };
@@ -1064,6 +1835,12 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
       y: ((e.clientY - rect.top) / Math.max(1, rect.height)) * MANGA_NAME_CANVAS_HEIGHT,
     };
   };
+
+  const resolveMarkerStrokePaint = (
+    ctx: CanvasRenderingContext2D,
+    patternId: MangaTonePatternId,
+    color: string
+  ): string | CanvasPattern => createToneCanvasPattern(ctx, patternId, color);
 
   const finalizeActiveCanvasStroke = (e?: React.PointerEvent<HTMLCanvasElement>) => {
     const stroke = activeStrokeRef.current;
@@ -1081,103 +1858,217 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
       }
     }
 
-    if (stroke.tool === 'line' && stroke.lineStart) {
+    const off = ensureOffscreenLayerCanvas(stroke.layerId);
+    const offCtx = off.getContext('2d');
+
+    if (stroke.tool === 'pen' && stroke.bubbleFillMode === 'realtime_pen') {
+      clearCanvas2D(previewCanvasRef.current);
+      commitRealtimeBubbleStroke(off, stroke.points, {
+        strokeColor: stroke.color,
+        lineWidth: stroke.lineWidth,
+        fillOpacity: stroke.bubbleFillOpacity ?? 1,
+        autoMerge: stroke.bubbleAutoMerge ?? true,
+      });
+    } else if (stroke.tool === 'line' && stroke.lineStart) {
       const target = e
         ? resolveSnappedLineEnd(stroke.lineStart, getCanvasPoint(e), e.shiftKey)
         : (stroke.lastLineEnd ?? stroke.lineStart);
       clearCanvas2D(previewCanvasRef.current);
 
-      const ctx = drawCanvasRef.current?.getContext('2d');
-      if (ctx) {
-        ctx.save();
-        ctx.strokeStyle = stroke.color;
-        ctx.lineWidth = stroke.lineWidth;
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.moveTo(stroke.lineStart.x, stroke.lineStart.y);
-        ctx.lineTo(target.x, target.y);
-        ctx.stroke();
-        ctx.restore();
+      if (offCtx) {
+        offCtx.save();
+        offCtx.strokeStyle = stroke.color;
+        offCtx.lineWidth = stroke.lineWidth;
+        offCtx.lineCap = 'round';
+        offCtx.beginPath();
+        offCtx.moveTo(stroke.lineStart.x, stroke.lineStart.y);
+        offCtx.lineTo(target.x, target.y);
+        offCtx.stroke();
+        offCtx.restore();
+      }
+      if (stroke.bubbleFillMode === 'auto_enclose') {
+        autoFillEnclosedRegionsOnCanvas(off, {
+          gapClosePx: stroke.bubbleGapClosePx ?? 8,
+          fillOpacity: stroke.bubbleFillOpacity ?? 1,
+        });
       }
     } else if (stroke.tool === 'marker') {
-      commitOverlayStrokeToMain(
-        drawCanvasRef.current,
-        previewCanvasRef.current,
-        stroke.opacity,
-        true
-      );
-    } else {
-      const ctx = drawCanvasRef.current?.getContext('2d');
-      if (ctx) {
-        finalizeIncrementalSmoothStroke(ctx, stroke.points, {
-          color: stroke.color,
-          lineWidth: stroke.lineWidth,
-          compositeOperation: stroke.tool === 'eraser' ? 'destination-out' : 'source-over',
-          alpha: 1,
+      commitOverlayStrokeToMain(off, previewCanvasRef.current, stroke.opacity, true);
+    } else if (offCtx) {
+      finalizeIncrementalSmoothStroke(offCtx, stroke.points, {
+        color: stroke.color,
+        lineWidth: stroke.lineWidth,
+        compositeOperation: stroke.tool === 'eraser' ? 'destination-out' : 'source-over',
+        alpha: 1,
+      });
+      if (stroke.tool === 'pen' && stroke.bubbleFillMode === 'auto_enclose') {
+        autoFillEnclosedRegionsOnCanvas(off, {
+          gapClosePx: stroke.bubbleGapClosePx ?? 8,
+          fillOpacity: stroke.bubbleFillOpacity ?? 1,
         });
       }
     }
 
-    persistCanvasToScene();
+    persistLayeredPageToScene({ dirtyLayerIds: [stroke.layerId] });
   };
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (bubbleMoveMode || isHandPanActive || tool === 'hand') return;
+    if (bubbleMoveMode || isHandPanActive || tool === 'hand' || isTemplateBubbleInteractive) return;
     if (e.button !== 0 || activeStrokeRef.current) return;
+    const targetLayer = ensureActiveLayerEditable();
+    if (!targetLayer) return;
+
     const canvas = drawCanvasRef.current;
     if (!canvas) return;
+    const pt = getCanvasPoint(e);
+
+    // Option 4: Manual White-Fill / White-Erase Bucket Tools on Hand-Drawn Bubble Layer
+    if (
+      targetLayer.kind === 'bubble' &&
+      bubbleDrawMode === 'hand' &&
+      bubbleBucketTool !== 'none'
+    ) {
+      const off = ensureOffscreenLayerCanvas(targetLayer.id);
+      pushRasterUndoSnapshot(targetLayer.id);
+
+      if (bubbleBucketTool === 'fill_white') {
+        const res = applyManualWhiteBucketFill(off, pt.x, pt.y, {
+          gapClosePx: bubbleGapClosePx,
+          fillOpacity: bubbleFillOpacity,
+        });
+        if (res.abortedOpenArea) {
+          undoStackRef.current.pop();
+          setUndoCount(undoStackRef.current.length);
+          showToast(
+            '輪郭が開いているため白塗りを中止しました。隙間閉じを強めるか輪郭を閉じてお試しください。'
+          );
+          return;
+        }
+        if (res.filledPixels === 0) {
+          undoStackRef.current.pop();
+          setUndoCount(undoStackRef.current.length);
+          showToast('白塗りできる領域が見つかりませんでした（輪郭の内側をクリックしてください）。');
+          return;
+        }
+        persistLayeredPageToScene({ dirtyLayerIds: [targetLayer.id] });
+        return;
+      }
+
+      if (bubbleBucketTool === 'erase_white') {
+        const erased = applyManualWhiteBucketErase(off, pt.x, pt.y);
+        if (erased === 0) {
+          undoStackRef.current.pop();
+          setUndoCount(undoStackRef.current.length);
+          showToast('白下地が見つかりませんでした（白く塗られた内側をクリックしてください）。');
+          return;
+        }
+        persistLayeredPageToScene({ dirtyLayerIds: [targetLayer.id] });
+        return;
+      }
+    }
+
     try {
       canvas.setPointerCapture(e.pointerId);
     } catch {
       // Ignore capture error on synthetic events
     }
 
-    const pt = getCanvasPoint(e);
-    pushUndoSnapshot();
+    pushRasterUndoSnapshot(targetLayer.id);
 
-    const lineWidth =
-      tool === 'eraser'
-        ? brushSize * ERASER_WIDTH_MULTIPLIER
-        : tool === 'marker'
-          ? brushSize * MARKER_WIDTH_MULTIPLIER
-          : brushSize;
+    const lineWidth = toolSizes[tool];
     const strokeColor = tool === 'eraser' ? '#000000' : penColor;
     const opacity = clampMarkerOpacity(markerOpacity);
+    const effectiveBubbleFillMode: HandBubbleFillMode | undefined =
+      targetLayer.kind === 'bubble' && bubbleDrawMode === 'hand'
+        ? handBubbleFillMode
+        : undefined;
 
     activeStrokeRef.current = {
       pointerId: e.pointerId,
+      layerId: targetLayer.id,
       tool,
       color: strokeColor,
+      tonePattern,
       lineWidth,
       opacity,
       points: [pt],
       lineStart: tool === 'line' ? pt : null,
       lastLineEnd: tool === 'line' ? pt : null,
+      bubbleFillMode: effectiveBubbleFillMode,
+      bubbleAutoMerge,
+      bubbleFillOpacity,
+      bubbleGapClosePx,
     };
 
     if (tool === 'line') {
       return;
     }
 
-    if (tool === 'marker') {
-      renderOverlayMarkerStroke(previewCanvasRef.current, [pt], {
-        color: strokeColor,
-        lineWidth,
-      });
+    if (tool === 'pen' && effectiveBubbleFillMode === 'realtime_pen') {
+      const pCanvas = previewCanvasRef.current;
+      if (pCanvas) {
+        renderRealtimeBubblePreview(pCanvas, [pt], {
+          strokeColor,
+          lineWidth,
+          fillOpacity: bubbleFillOpacity,
+        });
+        redrawCompositeCanvas(undefined, undefined, {
+          layerId: targetLayer.id,
+          canvas: pCanvas,
+          opacity: 1,
+        });
+      }
       return;
     }
 
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    drawIncrementalSmoothSegment(ctx, [pt], {
+    if (tool === 'marker') {
+      const pCanvas = previewCanvasRef.current;
+      const pCtx = pCanvas?.getContext('2d');
+      if (pCanvas && pCtx) {
+        const paint = resolveMarkerStrokePaint(pCtx, tonePattern, strokeColor);
+        renderOverlayMarkerStroke(pCanvas, [pt], {
+          color: paint,
+          lineWidth,
+        });
+        redrawCompositeCanvas(undefined, undefined, {
+          layerId: targetLayer.id,
+          canvas: pCanvas,
+          opacity,
+        });
+      }
+      return;
+    }
+
+    const off = ensureOffscreenLayerCanvas(targetLayer.id);
+    const offCtx = off.getContext('2d');
+    if (!offCtx) return;
+    drawIncrementalSmoothSegment(offCtx, [pt], {
       color: strokeColor,
       lineWidth,
       compositeOperation: tool === 'eraser' ? 'destination-out' : 'source-over',
       alpha: 1,
     });
+    redrawCompositeCanvas();
+  };
+
+  const updateBrushCursorPosition = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType === 'touch') {
+      if (isCursorInsideCanvas) setIsCursorInsideCanvas(false);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width > 0 && brushCursorRef.current) {
+      const cx = e.clientX - rect.left;
+      const cy = e.clientY - rect.top;
+      brushCursorRef.current.style.transform = `translate3d(${cx}px, ${cy}px, 0)`;
+    }
+    if (!isCursorInsideCanvas) {
+      setIsCursorInsideCanvas(true);
+    }
   };
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    updateBrushCursorPosition(e);
     const stroke = activeStrokeRef.current;
     if (!stroke || stroke.pointerId !== e.pointerId || bubbleMoveMode) return;
     if (e.pointerType === 'mouse' && e.buttons === 0) {
@@ -1190,7 +2081,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
     if (stroke.tool === 'line' && stroke.lineStart) {
       const pCanvas = previewCanvasRef.current;
       const pCtx = pCanvas?.getContext('2d');
-      if (pCtx) {
+      if (pCanvas && pCtx) {
         pCtx.clearRect(0, 0, MANGA_NAME_CANVAS_WIDTH, MANGA_NAME_CANVAS_HEIGHT);
         const target = resolveSnappedLineEnd(stroke.lineStart, pt, e.shiftKey);
         stroke.lastLineEnd = target;
@@ -1203,6 +2094,11 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
         pCtx.lineTo(target.x, target.y);
         pCtx.stroke();
         pCtx.restore();
+        redrawCompositeCanvas(undefined, undefined, {
+          layerId: stroke.layerId,
+          canvas: pCanvas,
+          opacity: 1,
+        });
       }
       return;
     }
@@ -1210,29 +2106,259 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
     if (!shouldAppendStrokePoint(stroke.points, pt)) return;
     stroke.points.push(pt);
 
-    if (stroke.tool === 'marker') {
-      renderOverlayMarkerStroke(previewCanvasRef.current, stroke.points, {
-        color: stroke.color,
-        lineWidth: stroke.lineWidth,
-      });
+    if (stroke.tool === 'pen' && stroke.bubbleFillMode === 'realtime_pen') {
+      const pCanvas = previewCanvasRef.current;
+      if (pCanvas) {
+        renderRealtimeBubblePreview(pCanvas, stroke.points, {
+          strokeColor: stroke.color,
+          lineWidth: stroke.lineWidth,
+          fillOpacity: stroke.bubbleFillOpacity ?? 1,
+        });
+        redrawCompositeCanvas(undefined, undefined, {
+          layerId: stroke.layerId,
+          canvas: pCanvas,
+          opacity: 1,
+        });
+      }
       return;
     }
 
-    const ctx = drawCanvasRef.current?.getContext('2d');
-    if (!ctx) return;
-    drawIncrementalSmoothSegment(ctx, stroke.points, {
+    if (stroke.tool === 'marker') {
+      const pCanvas = previewCanvasRef.current;
+      const pCtx = pCanvas?.getContext('2d');
+      if (pCanvas && pCtx) {
+        const paint = resolveMarkerStrokePaint(pCtx, stroke.tonePattern, stroke.color);
+        renderOverlayMarkerStroke(pCanvas, stroke.points, {
+          color: paint,
+          lineWidth: stroke.lineWidth,
+        });
+        redrawCompositeCanvas(undefined, undefined, {
+          layerId: stroke.layerId,
+          canvas: pCanvas,
+          opacity: stroke.opacity,
+        });
+      }
+      return;
+    }
+
+    const off = ensureOffscreenLayerCanvas(stroke.layerId);
+    const offCtx = off.getContext('2d');
+    if (!offCtx) return;
+    drawIncrementalSmoothSegment(offCtx, stroke.points, {
       color: stroke.color,
       lineWidth: stroke.lineWidth,
       compositeOperation: stroke.tool === 'eraser' ? 'destination-out' : 'source-over',
       alpha: 1,
     });
+    redrawCompositeCanvas();
   };
 
   const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     finalizeActiveCanvasStroke(e);
   };
 
-  // Option 3: Draggable speech bubble handlers
+  // フキダシ方式②: Interactive Template Bubble Overlay Handlers (create / move / resize / tail aim)
+  const getNormalizedStagePoint = (e: React.PointerEvent<HTMLElement>): { nx: number; ny: number } => {
+    const stage = canvasStageRef.current;
+    if (!stage) return { nx: 0.5, ny: 0.5 };
+    const rect = stage.getBoundingClientRect();
+    return {
+      nx: Math.max(0.01, Math.min(0.99, (e.clientX - rect.left) / Math.max(1, rect.width))),
+      ny: Math.max(0.01, Math.min(0.99, (e.clientY - rect.top) / Math.max(1, rect.height))),
+    };
+  };
+
+  const handleTemplateStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isTemplateBubbleInteractive || e.button !== 0) return;
+    const targetLayer = ensureActiveLayerEditable();
+    if (!targetLayer) return;
+
+    const { nx, ny } = getNormalizedStagePoint(e);
+    const hit = hitTestTemplateBubble(templateBubblesRef.current, targetLayer.id, nx, ny);
+
+    e.currentTarget.setPointerCapture(e.pointerId);
+
+    if (hit) {
+      setSelectedTemplateBubbleId(hit.id);
+      pushBubblesUndoSnapshot();
+      templateDragRef.current = {
+        mode: 'move',
+        pointerId: e.pointerId,
+        bubbleId: hit.id,
+        startX: nx,
+        startY: ny,
+        origX: hit.x,
+        origY: hit.y,
+        origTailX: hit.tailX,
+        origTailY: hit.tailY,
+        moved: false,
+      };
+      return;
+    }
+
+    // Empty area -> drag to place new template bubble
+    setSelectedTemplateBubbleId(null);
+    templateDragRef.current = {
+      mode: 'create',
+      pointerId: e.pointerId,
+      layerId: targetLayer.id,
+      startX: nx,
+      startY: ny,
+      currX: nx,
+      currY: ny,
+    };
+    setDraftTemplateRect({ x: nx, y: ny, w: 0, h: 0 });
+  };
+
+  const handleTemplateResizePointerDown = (
+    e: React.PointerEvent<HTMLButtonElement>,
+    bubble: MangaNameTemplateBubble
+  ) => {
+    e.stopPropagation();
+    if (!ensureActiveLayerEditable()) return;
+    pushBubblesUndoSnapshot();
+    const { nx, ny } = getNormalizedStagePoint(e);
+    e.currentTarget.setPointerCapture(e.pointerId);
+    templateDragRef.current = {
+      mode: 'resize',
+      pointerId: e.pointerId,
+      bubbleId: bubble.id,
+      startX: nx,
+      startY: ny,
+      origW: bubble.w,
+      origH: bubble.h,
+    };
+  };
+
+  const handleTemplateTailPointerDown = (
+    e: React.PointerEvent<HTMLButtonElement>,
+    bubble: MangaNameTemplateBubble
+  ) => {
+    e.stopPropagation();
+    if (!ensureActiveLayerEditable()) return;
+    pushBubblesUndoSnapshot();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    templateDragRef.current = {
+      mode: 'tail',
+      pointerId: e.pointerId,
+      bubbleId: bubble.id,
+    };
+  };
+
+  const handleTemplateStagePointerMove = (e: React.PointerEvent<HTMLElement>) => {
+    const drag = templateDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const { nx, ny } = getNormalizedStagePoint(e);
+
+    if (drag.mode === 'create') {
+      drag.currX = nx;
+      drag.currY = ny;
+      setDraftTemplateRect({
+        x: Math.min(drag.startX, nx),
+        y: Math.min(drag.startY, ny),
+        w: Math.abs(nx - drag.startX),
+        h: Math.abs(ny - drag.startY),
+      });
+      return;
+    }
+
+    if (drag.mode === 'move') {
+      const dx = nx - drag.startX;
+      const dy = ny - drag.startY;
+      if (Math.abs(dx) > 0.002 || Math.abs(dy) > 0.002) drag.moved = true;
+      const nextX = Math.max(0.05, Math.min(0.95, drag.origX + dx));
+      const nextY = Math.max(0.05, Math.min(0.95, drag.origY + dy));
+      const appliedDx = nextX - drag.origX;
+      const appliedDy = nextY - drag.origY;
+      const nextBubbles = templateBubblesRef.current.map((b) =>
+        b.id === drag.bubbleId
+          ? {
+              ...b,
+              x: nextX,
+              y: nextY,
+              tailX: Math.max(0.02, Math.min(0.98, drag.origTailX + appliedDx)),
+              tailY: Math.max(0.02, Math.min(0.98, drag.origTailY + appliedDy)),
+            }
+          : b
+      );
+      templateBubblesRef.current = nextBubbles;
+      setTemplateBubbles(nextBubbles);
+      redrawCompositeCanvas(undefined, nextBubbles, null);
+      return;
+    }
+
+    if (drag.mode === 'resize') {
+      const dx = nx - drag.startX;
+      const dy = ny - drag.startY;
+      const nextW = Math.max(0.08, Math.min(0.85, drag.origW + dx * 2));
+      const nextH = Math.max(0.06, Math.min(0.75, drag.origH + dy * 2));
+      const nextBubbles = templateBubblesRef.current.map((b) =>
+        b.id === drag.bubbleId ? { ...b, w: nextW, h: nextH } : b
+      );
+      templateBubblesRef.current = nextBubbles;
+      setTemplateBubbles(nextBubbles);
+      redrawCompositeCanvas(undefined, nextBubbles, null);
+      return;
+    }
+
+    if (drag.mode === 'tail') {
+      const nextBubbles = templateBubblesRef.current.map((b) =>
+        b.id === drag.bubbleId ? { ...b, tailX: nx, tailY: ny } : b
+      );
+      templateBubblesRef.current = nextBubbles;
+      setTemplateBubbles(nextBubbles);
+      redrawCompositeCanvas(undefined, nextBubbles, null);
+    }
+  };
+
+  const handleTemplateStagePointerUp = (e: React.PointerEvent<HTMLElement>) => {
+    const drag = templateDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    templateDragRef.current = null;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore
+    }
+
+    if (drag.mode === 'create') {
+      setDraftTemplateRect(null);
+      const rawW = Math.abs(drag.currX - drag.startX);
+      const rawH = Math.abs(drag.currY - drag.startY);
+      const isClickOnly = rawW < 0.03 && rawH < 0.03;
+      const cx = isClickOnly ? drag.startX : (drag.startX + drag.currX) / 2;
+      const cy = isClickOnly ? drag.startY : (drag.startY + drag.currY) / 2;
+      const w = isClickOnly ? 0.24 : Math.max(0.1, Math.min(0.85, rawW));
+      const h = isClickOnly ? 0.2 : Math.max(0.08, Math.min(0.75, rawH));
+
+      pushBubblesUndoSnapshot();
+      const created = createTemplateBubble({
+        layerId: drag.layerId,
+        shape: activeBubbleShape,
+        x: cx,
+        y: cy,
+        w,
+        h,
+      });
+      const nextBubbles = [...templateBubblesRef.current, created];
+      setSelectedTemplateBubbleId(created.id);
+      persistLayeredPageToScene({ nextTemplateBubbles: nextBubbles });
+      return;
+    }
+
+    if (drag.mode === 'move' && !drag.moved) {
+      // Clicked without moving -> pop unused undo snapshot
+      undoStackRef.current.pop();
+      setUndoCount(undoStackRef.current.length);
+      return;
+    }
+
+    persistLayeredPageToScene({ nextTemplateBubbles: templateBubblesRef.current });
+  };
+
+  // Option 3: Draggable script speech bubble handlers (legacy auto-bubble overlay)
   const handleBubblePointerDown = (
     e: React.PointerEvent<HTMLDivElement>,
     bubble: MangaNameBubblePlacement
@@ -1285,7 +2411,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
     commitNameAssetPatch({ bubbles: nextBubbles });
   };
 
-  // 保存案A: Register current page or all drawn pages to illustrations/
+  // 保存案A + Option 4: Register current page or all drawn pages to illustrations/
   const handleRegisterCurrentPage = async () => {
     if (!currentPage) return;
     setShowRegisterMenu(false);
@@ -1302,6 +2428,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
           activeMode,
           includeGuide: bakeGuideOnOutput,
           includeBubbles: bakeBubblesOnOutput,
+          excludeDraft: excludeDraftOnOutput,
           includePageNumber: false,
         },
         'image/webp'
@@ -1336,7 +2463,12 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
         pageNumber: startPage + pageIndex,
         nameAsset: getMangaNameForPage(scene, pageIndex),
       }))
-      .filter((t) => Boolean(t.nameAsset?.dataUrl));
+      .filter(
+        (t) =>
+          Boolean(t.nameAsset?.dataUrl) ||
+          Boolean(t.nameAsset?.templateBubbles?.length) ||
+          Boolean(t.nameAsset?.layers?.some((l) => Boolean(l.dataUrl)))
+      );
 
     if (targets.length === 0) {
       showToast('作画済みのネームページがありません。');
@@ -1358,6 +2490,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
             activeMode,
             includeGuide: bakeGuideOnOutput,
             includeBubbles: bakeBubblesOnOutput,
+            excludeDraft: excludeDraftOnOutput,
             includePageNumber: false,
           },
           'image/webp'
@@ -1381,7 +2514,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
     }
   };
 
-  // Option 5: Export PNG / Contact Sheet PNG / Print Sheet
+  // Option 5 + Option 4: Export PNG / Contact Sheet PNG / Print Sheet
   const handleDownloadCurrentPng = async () => {
     if (!currentPage) return;
     setShowExportMenu(false);
@@ -1397,6 +2530,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
         activeMode,
         includeGuide: bakeGuideOnOutput,
         includeBubbles: bakeBubblesOnOutput,
+        excludeDraft: excludeDraftOnOutput,
         includePageNumber: true,
       });
       showToast(`P${currentPageNumber} のネームをPNG保存しました。`);
@@ -1417,6 +2551,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
         activeMode,
         includeBubbles: bakeBubblesOnOutput,
         includeGuide: bakeGuideOnOutput,
+        excludeDraft: excludeDraftOnOutput,
       });
       showToast('見開き一覧シート（PNG）を保存しました。');
     } finally {
@@ -1598,6 +2733,14 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                   />
                   <span>コマ割りガイドを含める</span>
                 </label>
+                <label className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-[11px] text-slate-700 hover:bg-slate-50">
+                  <input
+                    type="checkbox"
+                    checked={excludeDraftOnOutput}
+                    onChange={(e) => setExcludeDraftOnOutput(e.target.checked)}
+                  />
+                  <span>下書きレイヤーを除外する</span>
+                </label>
                 <div className="border-t border-slate-100 pt-1.5 space-y-1">
                   <button
                     type="button"
@@ -1655,6 +2798,14 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                     onChange={(e) => setBakeGuideOnOutput(e.target.checked)}
                   />
                   <span>コマ割りガイドを含める</span>
+                </label>
+                <label className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-[11px] text-slate-700 hover:bg-slate-50">
+                  <input
+                    type="checkbox"
+                    checked={excludeDraftOnOutput}
+                    onChange={(e) => setExcludeDraftOnOutput(e.target.checked)}
+                  />
+                  <span>下書きレイヤーを除外する</span>
                 </label>
                 <div className="border-t border-slate-100 pt-1 space-y-0.5">
                   <button
@@ -1813,13 +2964,17 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                     const active =
                       item.id === 'hand'
                         ? isHandPanActive && !bubbleMoveMode
-                        : !bubbleMoveMode && !isSpacePanning && tool === item.id;
+                        : !bubbleMoveMode &&
+                          !isSpacePanning &&
+                          activeBubbleBucketTool === 'none' &&
+                          tool === item.id;
                     return (
                       <button
                         key={item.id}
                         type="button"
                         onClick={() => {
                           setBubbleMoveMode(false);
+                          setBubbleBucketTool('none');
                           setTool(item.id);
                         }}
                         title={
@@ -1851,6 +3006,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                       title={c.label}
                       onClick={() => {
                         setBubbleMoveMode(false);
+                        setBubbleBucketTool('none');
                         if (tool === 'eraser' || tool === 'hand') setTool('pen');
                         setPenColor(c.value);
                       }}
@@ -1864,50 +3020,63 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                   ))}
                 </div>
 
-                {/* Brush Size */}
-                <div className="inline-flex items-center rounded border border-slate-200 bg-slate-50 p-0.5 text-[10px]">
-                  {BRUSH_SIZES.map((s) => (
-                    <button
-                      key={s.id}
-                      type="button"
-                      onClick={() => setBrushSize(s.px)}
-                      className={`rounded px-1.5 py-0.5 font-medium ${
-                        brushSize === s.px
-                          ? 'bg-white text-slate-900 shadow-2xs'
-                          : 'text-slate-500 hover:text-slate-800'
-                      }`}
-                    >
-                      {s.label}
-                    </button>
-                  ))}
-                </div>
+                {/* Hybrid Integer-px Brush Size Control (管理案B + UI案③ + Options 2-4) */}
+                <BrushSizeControl
+                  toolKey={activeDrawToolKey}
+                  toolLabel={MANGA_NAME_TOOL_LABELS[activeDrawToolKey]}
+                  sizePx={currentBrushSizePx}
+                  defaultSizePx={DEFAULT_MANGA_NAME_TOOL_SIZES[activeDrawToolKey]}
+                  onChangeSizePx={handleChangeActiveToolSizePx}
+                  disabled={
+                    tool === 'hand' ||
+                    isTemplateBubbleInteractive ||
+                    activeBubbleBucketTool !== 'none'
+                  }
+                  previewColor={penColor}
+                  isAdult={isAdult}
+                />
 
-                {/* Option 2: Tone Opacity Control */}
+                {/* Option 1 + 2: Screentone Pattern & Opacity Control */}
                 {tool === 'marker' && (
-                  <label
-                    title="トーンの濃さ（不透明度 10%〜60%）"
-                    className="inline-flex items-center gap-1.5 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] text-slate-600 whitespace-nowrap"
-                  >
-                    <span>濃さ</span>
-                    <input
-                      type="range"
-                      min={Math.round(MARKER_OPACITY_MIN * 100)}
-                      max={Math.round(MARKER_OPACITY_MAX * 100)}
-                      step={1}
-                      value={Math.round(markerOpacity * 100)}
-                      onChange={(e) =>
-                        setMarkerOpacity(clampMarkerOpacity(Number(e.target.value) / 100))
-                      }
-                      aria-label="トーンの濃さ"
-                      className="w-16 accent-slate-800"
-                    />
-                    <span className="font-code w-7 text-right font-medium text-slate-800 tabular-nums">
-                      {Math.round(markerOpacity * 100)}%
-                    </span>
-                  </label>
+                  <div className="inline-flex items-center gap-1.5 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] text-slate-600 whitespace-nowrap">
+                    <select
+                      value={tonePattern}
+                      aria-label="スクリーントーン種別"
+                      onChange={(e) => setTonePattern(e.target.value as MangaTonePatternId)}
+                      className="bg-transparent text-[10px] font-semibold text-slate-800 focus:outline-none"
+                    >
+                      {MANGA_TONE_PATTERNS.map((tp) => (
+                        <option key={tp.id} value={tp.id}>
+                          {tp.shortLabel}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="text-slate-300">|</span>
+                    <label
+                      title="トーンの濃さ（不透明度 10%〜60%）"
+                      className="inline-flex items-center gap-1"
+                    >
+                      <span>濃さ</span>
+                      <input
+                        type="range"
+                        min={Math.round(MARKER_OPACITY_MIN * 100)}
+                        max={Math.round(MARKER_OPACITY_MAX * 100)}
+                        step={1}
+                        value={Math.round(markerOpacity * 100)}
+                        onChange={(e) =>
+                          setMarkerOpacity(clampMarkerOpacity(Number(e.target.value) / 100))
+                        }
+                        aria-label="トーンの濃さ"
+                        className="w-14 accent-slate-800"
+                      />
+                      <span className="font-code w-7 text-right font-medium text-slate-800 tabular-nums">
+                        {Math.round(markerOpacity * 100)}%
+                      </span>
+                    </label>
+                  </div>
                 )}
 
-                {/* Undo & Clear */}
+                {/* Undo & Clear Active Layer */}
                 <button
                   type="button"
                   disabled={undoCount === 0}
@@ -1921,7 +3090,9 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
 
                 {confirmClear ? (
                   <div className="inline-flex items-center gap-1 rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px]">
-                    <span className="text-rose-700">消去？</span>
+                    <span className="text-rose-700 whitespace-nowrap">
+                      {activeLayer?.name ?? '層'}を消去？
+                    </span>
                     <button
                       type="button"
                       onClick={handleClearCanvas}
@@ -1941,7 +3112,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                   <button
                     type="button"
                     onClick={() => setConfirmClear(true)}
-                    title="このページの描画をクリア"
+                    title={`選択中レイヤー（${activeLayer?.name ?? ''}）の描画をクリア`}
                     className="rounded border border-slate-200 bg-white p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-600"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -2263,6 +3434,29 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                     次P
                   </button>
                 </div>
+                {activeLayer && (
+                  <span
+                    className={`hidden sm:inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap ${
+                      MANGA_LAYER_KIND_META[activeLayer.kind].badgeClass
+                    }`}
+                  >
+                    <span>編集層: {activeLayer.name}</span>
+                    {activeLayer.kind === 'bubble' && (
+                      <span className="opacity-75">
+                        (
+                        {bubbleDrawMode === 'template'
+                          ? 'テンプレ'
+                          : activeBubbleBucketTool === 'fill_white'
+                            ? '手書き · 白塗りバケツ'
+                            : activeBubbleBucketTool === 'erase_white'
+                              ? '手書き · 白抜き消し'
+                              : `手書き · ${HAND_BUBBLE_FILL_MODE_META[handBubbleFillMode].shortLabel}`}
+                        )
+                      </span>
+                    )}
+                    {activeLayer.locked && <span className="text-amber-700">· ロック中</span>}
+                  </span>
+                )}
               </div>
 
               {/* Zoom Controls */}
@@ -2386,6 +3580,16 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                     <span>全体表示</span>
                   </button>
                 )}
+
+                {/* Narrow Screen Right Panel Drawer Toggle */}
+                <button
+                  type="button"
+                  onClick={() => setShowMobileRightDrawer((v) => !v)}
+                  className="inline-flex @3xl:hidden items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[10px] font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                >
+                  <Layers className="h-3 w-3" />
+                  <span>レイヤー / 脚本</span>
+                </button>
               </div>
             </div>
 
@@ -2454,33 +3658,156 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                       className="pointer-events-none absolute inset-0 h-full w-full"
                     />
 
-                    {/* Layer 3: Main Drawing Canvas */}
-                    <canvas
-                      ref={drawCanvasRef}
-                      width={MANGA_NAME_CANVAS_WIDTH}
-                      height={MANGA_NAME_CANVAS_HEIGHT}
-                      onPointerDown={handleCanvasPointerDown}
-                      onPointerMove={handleCanvasPointerMove}
-                      onPointerUp={handleCanvasPointerUp}
-                      onPointerCancel={handleCanvasPointerUp}
-                      onLostPointerCapture={handleCanvasPointerUp}
-                      className={`absolute inset-0 h-full w-full touch-none ${
-                        bubbleMoveMode || isHandPanActive
-                          ? 'pointer-events-none'
-                          : tool === 'eraser'
-                            ? 'cursor-cell'
-                            : 'cursor-crosshair'
-                      }`}
-                    />
+                    {/* Layer 3: Multi-Layer Composite Display Canvas */}
+                    {(() => {
+                      const showLiveBrushCursor =
+                        isCursorInsideCanvas &&
+                        !bubbleMoveMode &&
+                        !isHandPanActive &&
+                        !isTemplateBubbleInteractive &&
+                        activeBubbleBucketTool === 'none' &&
+                        tool !== 'hand' &&
+                        Boolean(activeLayer && !activeLayer.locked && activeLayer.visible);
+                      return (
+                        <>
+                          <canvas
+                            ref={drawCanvasRef}
+                            width={MANGA_NAME_CANVAS_WIDTH}
+                            height={MANGA_NAME_CANVAS_HEIGHT}
+                            onPointerEnter={updateBrushCursorPosition}
+                            onPointerDown={(e) => {
+                              updateBrushCursorPosition(e);
+                              handleCanvasPointerDown(e);
+                            }}
+                            onPointerMove={handleCanvasPointerMove}
+                            onPointerUp={handleCanvasPointerUp}
+                            onPointerCancel={handleCanvasPointerUp}
+                            onPointerLeave={() => setIsCursorInsideCanvas(false)}
+                            onLostPointerCapture={handleCanvasPointerUp}
+                            className={`absolute inset-0 h-full w-full touch-none ${
+                              bubbleMoveMode || isHandPanActive || isTemplateBubbleInteractive
+                                ? 'pointer-events-none'
+                                : activeBubbleBucketTool === 'fill_white'
+                                  ? 'cursor-pointer'
+                                  : activeBubbleBucketTool === 'erase_white'
+                                    ? 'cursor-cell'
+                                    : showLiveBrushCursor
+                                      ? 'cursor-none'
+                                      : tool === 'eraser'
+                                        ? 'cursor-cell'
+                                        : 'cursor-crosshair'
+                            }`}
+                          />
+                          {/* Option 1: Real-Scale Circular Brush Cursor Overlay */}
+                          <CanvasBrushCursorOverlay
+                            cursorRef={brushCursorRef}
+                            visible={showLiveBrushCursor}
+                            diameterCssPx={currentBrushSizePx * drawEffectiveScale}
+                            isEraser={tool === 'eraser'}
+                          />
+                        </>
+                      );
+                    })()}
 
-                    {/* Layer 4: Isolated Stroke Preview Layer (Tone / Line Tool) */}
+                    {/* Hidden Scratch Buffer for Tone / Line Live Preview (composited at active layer z-index) */}
                     <canvas
                       ref={previewCanvasRef}
                       width={MANGA_NAME_CANVAS_WIDTH}
                       height={MANGA_NAME_CANVAS_HEIGHT}
-                      style={{ opacity: tool === 'marker' ? markerOpacity : 1 }}
-                      className="pointer-events-none absolute inset-0 h-full w-full"
+                      className="hidden"
                     />
+
+                    {/* Layer 4: フキダシ方式② Interactive Template Bubble Stage Overlay */}
+                    {isTemplateBubbleInteractive && (
+                      <div
+                        onPointerDown={handleTemplateStagePointerDown}
+                        onPointerMove={handleTemplateStagePointerMove}
+                        onPointerUp={handleTemplateStagePointerUp}
+                        onPointerCancel={handleTemplateStagePointerUp}
+                        className="absolute inset-0 z-20 touch-none cursor-crosshair"
+                      >
+                        {/* Live Drag-to-Create Preview Box */}
+                        {draftTemplateRect && (
+                          <div
+                            style={{
+                              left: `${draftTemplateRect.x * 100}%`,
+                              top: `${draftTemplateRect.y * 100}%`,
+                              width: `${draftTemplateRect.w * 100}%`,
+                              height: `${draftTemplateRect.h * 100}%`,
+                            }}
+                            className="pointer-events-none absolute rounded-xl border-2 border-dashed border-sky-500 bg-sky-200/15"
+                          />
+                        )}
+
+                        {/* Active Selection Box + Resize + Tail Tip Handles */}
+                        {(() => {
+                          const sel = selectedTemplateBubbleId
+                            ? templateBubbles.find(
+                                (b) => b.id === selectedTemplateBubbleId && b.layerId === activeLayer?.id
+                              )
+                            : undefined;
+                          if (!sel) return null;
+                          const canTail =
+                            sel.hasTail && sel.shape !== 'narration' && sel.shape !== 'flash';
+                          return (
+                            <>
+                              {canTail && (
+                                <svg
+                                  viewBox="0 0 100 100"
+                                  preserveAspectRatio="none"
+                                  className="pointer-events-none absolute inset-0 h-full w-full"
+                                >
+                                  <line
+                                    x1={sel.x * 100}
+                                    y1={sel.y * 100}
+                                    x2={sel.tailX * 100}
+                                    y2={sel.tailY * 100}
+                                    stroke="#f59e0b"
+                                    strokeWidth="0.4"
+                                    strokeDasharray="1.2 1.2"
+                                  />
+                                </svg>
+                              )}
+                              <div
+                                style={{
+                                  left: `${(sel.x - sel.w / 2) * 100}%`,
+                                  top: `${(sel.y - sel.h / 2) * 100}%`,
+                                  width: `${sel.w * 100}%`,
+                                  height: `${sel.h * 100}%`,
+                                }}
+                                className="pointer-events-none absolute rounded border border-dashed border-sky-500 ring-1 ring-sky-400/40"
+                              >
+                                <button
+                                  type="button"
+                                  aria-label="フキダシのサイズを変更"
+                                  title="ドラッグでサイズ変更"
+                                  onPointerDown={(e) => handleTemplateResizePointerDown(e, sel)}
+                                  onPointerMove={handleTemplateStagePointerMove}
+                                  onPointerUp={handleTemplateStagePointerUp}
+                                  className="pointer-events-auto absolute -bottom-1.5 -right-1.5 h-3.5 w-3.5 cursor-nwse-resize rounded-xs border-2 border-white bg-sky-600 shadow-sm"
+                                />
+                              </div>
+                              {canTail && (
+                                <button
+                                  type="button"
+                                  aria-label="しっぽの向きを調整"
+                                  title="ドラッグでしっぽの先端位置を調整"
+                                  onPointerDown={(e) => handleTemplateTailPointerDown(e, sel)}
+                                  onPointerMove={handleTemplateStagePointerMove}
+                                  onPointerUp={handleTemplateStagePointerUp}
+                                  style={{
+                                    left: `${sel.tailX * 100}%`,
+                                    top: `${sel.tailY * 100}%`,
+                                    transform: 'translate(-50%, -50%) rotate(45deg)',
+                                  }}
+                                  className="pointer-events-auto absolute h-3.5 w-3.5 cursor-move border-2 border-white bg-amber-500 shadow-sm"
+                                />
+                              )}
+                            </>
+                          );
+                        })()}
+                      </div>
+                    )}
 
                     {/* Layer 5: Option 3 & Option 5 Proportional Vertical Speech Bubbles */}
                     {showBubbles &&
@@ -2493,118 +3820,183 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                   </div>
 
                   <div className="text-[10px] text-slate-400 whitespace-nowrap">
-                    Ctrl/⌘+ホイールで拡大縮小 · Space+ドラッグで移動 · 画像ドロップ/Ctrl+V貼付対応
+                    {isTemplateBubbleInteractive
+                      ? 'ドラッグでフキダシ作成 · 選択して移動 / 右下角でサイズ / 黄色ダイヤでしっぽ調整 · Deleteで削除'
+                      : activeBubbleBucketTool === 'fill_white'
+                        ? '白塗りバケツ: 閉領域や断ち切りフキダシの内側をクリックして白下地を充填'
+                        : activeBubbleBucketTool === 'erase_white'
+                          ? '白抜き消し: 白下地をクリックすると線画を残したまま白塗りだけ削除できます'
+                          : isBubbleHandMode && handBubbleFillMode === 'realtime_pen'
+                            ? '一筆白塗り: 輪郭を描くと内側がリアルタイムに白塗り · 重ね描きでしっぽも自動結合'
+                            : isBubbleHandMode && handBubbleFillMode === 'auto_enclose'
+                              ? '閉領域自動: ペンや枠線で囲んで離すと内側が自動で白塗りされます（隙間閉じ対応）'
+                              : 'Ctrl/⌘+ホイールで拡大縮小 · Space+ドラッグで移動 · 画像ドロップ/Ctrl+V貼付対応'}
                   </div>
                 </div>
               </div>
             </div>
           </div>
 
-          {/* Right Panel: Live Script & Quick Panel/Dialogue Editor */}
+          {/* Right Panel: 配置案B (2 Tabs: レイヤー / 脚本確認) */}
           <aside className="hidden @3xl:flex w-76 @5xl:w-84 shrink-0 flex-col border-l border-slate-200 bg-white">
-            <div className="flex items-center justify-between border-b border-slate-200 px-3 py-2">
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-slate-800">
-                  P{currentPageNumber} 脚本・セリフ連動
-                </div>
-                <div className="text-[10px] text-slate-400 tabular-nums">
-                  {currentPage.panels.length}コマ · セリフ {countPageStats(currentPage).totalChars}字
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => onAddPanel(activePageIndex)}
-                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] font-medium text-slate-700 hover:bg-slate-100"
-              >
-                <Plus className="h-3 w-3" />
-                <span>コマ追加</span>
-              </button>
-            </div>
-
-            <div className="flex-1 space-y-3 overflow-y-auto p-3">
-              {/* Page Note */}
-              <label className="block space-y-1">
-                <span className="text-[10px] font-medium text-slate-500">
-                  ページの狙い・めくりメモ
-                </span>
-                <input
-                  type="text"
-                  value={currentPage.note}
-                  onChange={(e) => onUpdatePageNote(activePageIndex, e.target.value)}
-                  placeholder="例: 見開きで感情が爆発する引き..."
-                  className="w-full rounded border border-slate-200 bg-slate-50/70 px-2 py-1 text-xs text-slate-800 focus:border-slate-400 focus:bg-white focus:outline-none"
-                />
-              </label>
-
-              {/* Panels List */}
-              {currentPage.panels.map((panel, pIdx) => (
-                <div
-                  key={panel.id}
-                  className="rounded-lg border border-slate-200 bg-slate-50/40 p-2.5 space-y-2"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-code text-[11px] font-bold text-slate-700">
-                      コマ {pIdx + 1}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onAddSpeech(activePageIndex, pIdx)}
-                      className="text-[10px] font-medium text-slate-500 hover:text-slate-900"
-                    >
-                      + セリフ
-                    </button>
-                  </div>
-
-                  <textarea
-                    rows={2}
-                    value={panel.visual}
-                    onChange={(e) =>
-                      onUpdatePanel(activePageIndex, pIdx, { visual: e.target.value })
-                    }
-                    placeholder="構図・表情・ト書き..."
-                    className="w-full resize-none rounded border border-slate-200 bg-white px-2 py-1 text-[11px] leading-snug text-slate-800 placeholder:text-slate-400 focus:border-slate-400 focus:outline-none"
-                  />
-
-                  {panel.speeches.length > 0 && (
-                    <div className="space-y-1.5">
-                      {panel.speeches.map((sp, sIdx) => (
-                        <div
-                          key={sp.id}
-                          className="rounded border border-slate-200/80 bg-white p-1.5 space-y-1"
-                        >
-                          <div className="flex items-center justify-between gap-1 text-[10px]">
-                            <span className="truncate font-semibold text-slate-700">
-                              {sp.speaker || '話者未指定'}
-                            </span>
-                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[9px] text-slate-500">
-                              {MANGA_SPEECH_TYPE_META[sp.type].label}
-                            </span>
-                          </div>
-                          <textarea
-                            rows={2}
-                            value={sp.text}
-                            onChange={(e) =>
-                              onUpdateSpeech(activePageIndex, pIdx, sIdx, {
-                                text: e.target.value,
-                              })
-                            }
-                            placeholder="セリフ..."
-                            className="w-full resize-none rounded border border-slate-100 bg-slate-50/50 px-1.5 py-1 text-[11px] leading-snug text-slate-900 focus:border-slate-300 focus:bg-white focus:outline-none"
-                          />
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {panel.sfx.trim() && (
-                    <div className="text-[10px] text-slate-500">
-                      <span className="font-semibold text-slate-600">擬音:</span> {panel.sfx}
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
+            <MangaNameRightSidebar
+              isAdult={isAdult}
+              activeTab={rightTab}
+              onChangeTab={setRightTab}
+              currentPage={currentPage}
+              currentPageNumber={currentPageNumber}
+              activePageIndex={activePageIndex}
+              onUpdatePageNote={onUpdatePageNote}
+              onAddPanel={onAddPanel}
+              onUpdatePanel={onUpdatePanel}
+              onAddSpeech={onAddSpeech}
+              onUpdateSpeech={onUpdateSpeech}
+              layers={layers}
+              activeLayerId={activeLayerId}
+              onSelectLayer={handleSelectLayer}
+              onAddLayer={handleAddLayer}
+              onDeleteLayer={handleDeleteLayer}
+              onClearActiveLayer={handleClearCanvas}
+              onUpdateLayerMeta={handleUpdateLayerMeta}
+              onReorderLayer={handleReorderLayer}
+              tool={tool}
+              activeDrawToolKey={activeDrawToolKey}
+              activeBrushSizePx={currentBrushSizePx}
+              defaultBrushSizePx={DEFAULT_MANGA_NAME_TOOL_SIZES[activeDrawToolKey]}
+              onChangeBrushSizePx={handleChangeActiveToolSizePx}
+              penColor={penColor}
+              tonePattern={tonePattern}
+              markerOpacity={markerOpacity}
+              onSelectTool={(nextTool) => {
+                setBubbleMoveMode(false);
+                setBubbleBucketTool('none');
+                setTool(nextTool);
+              }}
+              onSelectPenColor={setPenColor}
+              onSelectTonePattern={setTonePattern}
+              onChangeMarkerOpacity={setMarkerOpacity}
+              bubbleDrawMode={bubbleDrawMode}
+              onChangeBubbleDrawMode={(mode) => {
+                setBubbleMoveMode(false);
+                setBubbleBucketTool('none');
+                setBubbleDrawMode(mode);
+              }}
+              handBubbleFillMode={handBubbleFillMode}
+              onChangeHandBubbleFillMode={(mode) => {
+                setBubbleMoveMode(false);
+                setBubbleBucketTool('none');
+                if (tool === 'hand' || tool === 'eraser') setTool('pen');
+                setHandBubbleFillMode(mode);
+              }}
+              bubbleGapClosePx={bubbleGapClosePx}
+              onChangeBubbleGapClosePx={setBubbleGapClosePx}
+              bubbleAutoMerge={bubbleAutoMerge}
+              onChangeBubbleAutoMerge={setBubbleAutoMerge}
+              bubbleFillOpacity={bubbleFillOpacity}
+              onChangeBubbleFillOpacity={setBubbleFillOpacity}
+              bubbleBucketTool={bubbleBucketTool}
+              onChangeBubbleBucketTool={(nextBucket) => {
+                setBubbleMoveMode(false);
+                if (nextBucket !== 'none' && tool === 'hand') setTool('pen');
+                setBubbleBucketTool(nextBucket);
+              }}
+              activeBubbleShape={activeBubbleShape}
+              onSelectBubbleShape={setActiveBubbleShape}
+              templateBubbles={templateBubbles}
+              selectedTemplateBubbleId={selectedTemplateBubbleId}
+              onSelectTemplateBubble={setSelectedTemplateBubbleId}
+              onInsertTemplateBubbleAtCenter={handleInsertTemplateBubbleAtCenter}
+              onUpdateTemplateBubble={handleUpdateTemplateBubble}
+              onDeleteTemplateBubble={handleDeleteTemplateBubble}
+              onRasterizeTemplateBubble={handleRasterizeTemplateBubble}
+              onImportScriptSpeechesToTemplate={handleImportScriptSpeechesToTemplate}
+            />
           </aside>
+
+          {/* Narrow Screen Drawer for Right Panel */}
+          {showMobileRightDrawer && (
+            <div className="fixed inset-0 z-40 flex justify-end bg-slate-900/35 @3xl:hidden">
+              <div
+                className="flex-1"
+                onClick={() => setShowMobileRightDrawer(false)}
+              />
+              <div className="h-full w-80 max-w-[90vw] border-l border-slate-200 bg-white shadow-2xl">
+                <MangaNameRightSidebar
+                  isAdult={isAdult}
+                  activeTab={rightTab}
+                  onChangeTab={setRightTab}
+                  currentPage={currentPage}
+                  currentPageNumber={currentPageNumber}
+                  activePageIndex={activePageIndex}
+                  onUpdatePageNote={onUpdatePageNote}
+                  onAddPanel={onAddPanel}
+                  onUpdatePanel={onUpdatePanel}
+                  onAddSpeech={onAddSpeech}
+                  onUpdateSpeech={onUpdateSpeech}
+                  layers={layers}
+                  activeLayerId={activeLayerId}
+                  onSelectLayer={handleSelectLayer}
+                  onAddLayer={handleAddLayer}
+                  onDeleteLayer={handleDeleteLayer}
+                  onClearActiveLayer={handleClearCanvas}
+                  onUpdateLayerMeta={handleUpdateLayerMeta}
+                  onReorderLayer={handleReorderLayer}
+                  tool={tool}
+                  activeDrawToolKey={activeDrawToolKey}
+                  activeBrushSizePx={currentBrushSizePx}
+                  defaultBrushSizePx={DEFAULT_MANGA_NAME_TOOL_SIZES[activeDrawToolKey]}
+                  onChangeBrushSizePx={handleChangeActiveToolSizePx}
+                  penColor={penColor}
+                  tonePattern={tonePattern}
+                  markerOpacity={markerOpacity}
+                  onSelectTool={(nextTool) => {
+                    setBubbleMoveMode(false);
+                    setBubbleBucketTool('none');
+                    setTool(nextTool);
+                  }}
+                  onSelectPenColor={setPenColor}
+                  onSelectTonePattern={setTonePattern}
+                  onChangeMarkerOpacity={setMarkerOpacity}
+                  bubbleDrawMode={bubbleDrawMode}
+                  onChangeBubbleDrawMode={(mode) => {
+                    setBubbleMoveMode(false);
+                    setBubbleBucketTool('none');
+                    setBubbleDrawMode(mode);
+                  }}
+                  handBubbleFillMode={handBubbleFillMode}
+                  onChangeHandBubbleFillMode={(mode) => {
+                    setBubbleMoveMode(false);
+                    setBubbleBucketTool('none');
+                    if (tool === 'hand' || tool === 'eraser') setTool('pen');
+                    setHandBubbleFillMode(mode);
+                  }}
+                  bubbleGapClosePx={bubbleGapClosePx}
+                  onChangeBubbleGapClosePx={setBubbleGapClosePx}
+                  bubbleAutoMerge={bubbleAutoMerge}
+                  onChangeBubbleAutoMerge={setBubbleAutoMerge}
+                  bubbleFillOpacity={bubbleFillOpacity}
+                  onChangeBubbleFillOpacity={setBubbleFillOpacity}
+                  bubbleBucketTool={bubbleBucketTool}
+                  onChangeBubbleBucketTool={(nextBucket) => {
+                    setBubbleMoveMode(false);
+                    if (nextBucket !== 'none' && tool === 'hand') setTool('pen');
+                    setBubbleBucketTool(nextBucket);
+                  }}
+                  activeBubbleShape={activeBubbleShape}
+                  onSelectBubbleShape={setActiveBubbleShape}
+                  templateBubbles={templateBubbles}
+                  selectedTemplateBubbleId={selectedTemplateBubbleId}
+                  onSelectTemplateBubble={setSelectedTemplateBubbleId}
+                  onInsertTemplateBubbleAtCenter={handleInsertTemplateBubbleAtCenter}
+                  onUpdateTemplateBubble={handleUpdateTemplateBubble}
+                  onDeleteTemplateBubble={handleDeleteTemplateBubble}
+                  onRasterizeTemplateBubble={handleRasterizeTemplateBubble}
+                  onImportScriptSpeechesToTemplate={handleImportScriptSpeechesToTemplate}
+                  onCloseMobileDrawer={() => setShowMobileRightDrawer(false)}
+                />
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -2624,7 +4016,16 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300 whitespace-nowrap">
+                <input
+                  type="checkbox"
+                  checked={excludeDraftInSpread}
+                  onChange={(e) => setExcludeDraftInSpread(e.target.checked)}
+                />
+                <span>下書き非表示</span>
+              </label>
+
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300 whitespace-nowrap">
                 <input
                   type="checkbox"
                   checked={showBubbles}
@@ -2863,21 +4264,27 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                           isSpacePanning ? 'pointer-events-none' : ''
                         }`}
                       >
-                        {asset?.dataUrl ? (
-                          <img
-                            src={asset.dataUrl}
-                            alt={`P${slot.info.pageNumber}`}
-                            className="h-full w-full object-contain"
-                          />
-                        ) : (
-                          <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-slate-400">
-                            <ImageIcon className="h-8 w-8 opacity-30" />
-                            <span className="text-xs">P{slot.info.pageNumber} ネーム未作画</span>
-                            <span className="text-[10px] text-slate-400">
-                              クリックして作画を開始
-                            </span>
-                          </div>
-                        )}
+                        {(() => {
+                          const displaySrc =
+                            excludeDraftInSpread && draftExcludedPageUrls[slot.pageIndex]
+                              ? draftExcludedPageUrls[slot.pageIndex]
+                              : asset?.dataUrl;
+                          return displaySrc ? (
+                            <img
+                              src={displaySrc}
+                              alt={`P${slot.info.pageNumber}`}
+                              className="h-full w-full object-contain"
+                            />
+                          ) : (
+                            <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-slate-400">
+                              <ImageIcon className="h-8 w-8 opacity-30" />
+                              <span className="text-xs">P{slot.info.pageNumber} ネーム未作画</span>
+                              <span className="text-[10px] text-slate-400">
+                                クリックして作画を開始
+                              </span>
+                            </div>
+                          );
+                        })()}
                         {showBubbles &&
                           renderSpeechBubbleLayer(slot.page, bubbles, false, spreadEffectiveScale)}
 
@@ -2931,7 +4338,15 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-3">
-              <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-slate-200">
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-slate-200 whitespace-nowrap">
+                <input
+                  type="checkbox"
+                  checked={excludeDraftInSpread}
+                  onChange={(e) => setExcludeDraftInSpread(e.target.checked)}
+                />
+                <span>下書き非表示</span>
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-slate-200 whitespace-nowrap">
                 <input
                   type="checkbox"
                   checked={showBubbles}
@@ -2939,7 +4354,7 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                 />
                 <span>フキダシ表示</span>
               </label>
-              <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-slate-200">
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-slate-200 whitespace-nowrap">
                 <input
                   type="checkbox"
                   checked={printIncludeNotes}
@@ -3018,17 +4433,23 @@ export const MangaNameStudio: React.FC<MangaNameStudioProps> = ({
                             </span>
                           </div>
                           <div className="relative aspect-[708/1000] w-full overflow-hidden rounded border border-slate-300 bg-white">
-                            {asset?.dataUrl ? (
-                              <img
-                                src={asset.dataUrl}
-                                alt={`P${slot.info.pageNumber}`}
-                                className="h-full w-full object-contain"
-                              />
-                            ) : (
-                              <div className="flex h-full w-full items-center justify-center text-xs text-slate-300">
-                                （未作画）
-                              </div>
-                            )}
+                            {(() => {
+                              const printSrc =
+                                excludeDraftInSpread && draftExcludedPageUrls[slot.pageIndex]
+                                  ? draftExcludedPageUrls[slot.pageIndex]
+                                  : asset?.dataUrl;
+                              return printSrc ? (
+                                <img
+                                  src={printSrc}
+                                  alt={`P${slot.info.pageNumber}`}
+                                  className="h-full w-full object-contain"
+                                />
+                              ) : (
+                                <div className="flex h-full w-full items-center justify-center text-xs text-slate-300">
+                                  （未作画）
+                                </div>
+                              );
+                            })()}
                             {showBubbles && renderSpeechBubbleLayer(slot.page, bubbles, false, 0.62)}
                           </div>
                           {printIncludeNotes && slot.page.note.trim() && (

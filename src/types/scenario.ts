@@ -278,6 +278,55 @@ export interface MangaNameBubblePlacement {
   fontSize?: number; // px relative to 708px canvas width
 }
 
+export type MangaNameLayerKind = 'draft' | 'ink' | 'tone' | 'bubble' | 'free';
+
+export type MangaNameLayerBlendMode = 'normal' | 'multiply' | 'screen';
+
+export type MangaTonePatternId =
+  | 'solid'
+  | 'dot_light'
+  | 'dot_medium'
+  | 'dot_dense'
+  | 'hatch'
+  | 'crosshatch';
+
+export type MangaNameBubbleShape =
+  | 'oval'
+  | 'round_rect'
+  | 'shout'
+  | 'thought'
+  | 'narration'
+  | 'flash';
+
+export interface MangaNameLayerAsset {
+  id: string;
+  name: string;
+  kind: MangaNameLayerKind;
+  visible: boolean;
+  locked: boolean;
+  opacity: number; // 0.1..1.0
+  blendMode: MangaNameLayerBlendMode;
+  dataUrl: string; // '' when blank to save storage
+}
+
+export interface MangaNameTemplateBubble {
+  id: string;
+  layerId: string;
+  shape: MangaNameBubbleShape;
+  x: number; // 0..1 normalized center X
+  y: number; // 0..1 normalized center Y
+  w: number; // 0.08..0.85 normalized width
+  h: number; // 0.06..0.75 normalized height
+  hasTail: boolean;
+  tailX: number; // 0..1 normalized tail tip X
+  tailY: number; // 0..1 normalized tail tip Y
+  strokeWidth: 'thin' | 'normal' | 'thick';
+  text: string;
+  fontSize: number; // px relative to 708px canvas width (12..32)
+  bold: boolean;
+  sourceSpeechKey?: string;
+}
+
 export interface MangaNamePageAsset {
   pageIndex: number;
   dataUrl: string;
@@ -285,6 +334,8 @@ export interface MangaNamePageAsset {
   height?: number;
   guideTemplate?: MangaNameGuideId;
   bubbles?: MangaNameBubblePlacement[];
+  layers?: MangaNameLayerAsset[];
+  templateBubbles?: MangaNameTemplateBubble[];
   linkedIllustrationId?: string;
   updatedAt?: string;
 }
